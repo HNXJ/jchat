@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jchat"
+version = "0.1.0"
+description = "Minimal localhost message bus for coordinating AI agents."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+jchat = "jchat:main"
+
+[tool.setuptools]
+py-modules = ["jchat"]
