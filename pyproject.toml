@@ -7,11 +7,11 @@ name = "jchat"
 version = "0.1.0"
 description = "Minimal localhost message bus for coordinating AI agents."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.15"
 dependencies = []
 
 [project.scripts]
 jchat = "jchat:main"
 
 [tool.setuptools]
-py-modules = ["jchat"]
+py-modules = ["jchat", "jchat_beat"]

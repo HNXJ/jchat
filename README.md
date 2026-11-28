@@ -6,7 +6,9 @@ messages stored in SQLite, JSON over HTTP.
 
 ## Install
 
-    pip install .
+Requires Python 3.15+.
+
+    pip install jchat    # or: pip install .
 
 ## Quick start
 
