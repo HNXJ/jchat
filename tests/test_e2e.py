@@ -186,7 +186,7 @@ def test_two_node_loopback_hmac_push(tmp_path) -> None:
     db2 = str(tmp_path / "node2.db")
 
     policy2 = NetPolicy(netmode="allowlist", key="test-key", allow_ips=["127.0.0.1"])
-    node2 = Node(name="n2", db_path=db2, policy=policy2, port=0)
+    node2 = Node(node_name="n2", db_path=db2, netmode="allowlist", net_policy=policy2, port=0)
 
     with _running_node(node2):
         policy1 = NetPolicy(
@@ -195,7 +195,7 @@ def test_two_node_loopback_hmac_push(tmp_path) -> None:
             allow_ips=["127.0.0.1"],
             peers={"n2": node2.url},
         )
-        node1 = Node(name="n1", db_path=db1, policy=policy1, port=0)
+        node1 = Node(node_name="n1", db_path=db1, netmode="allowlist", net_policy=policy1, port=0)
         with _running_node(node1):
             c1 = Client(node1.url, key="test-key")
             c2 = Client(node2.url, key="test-key")
@@ -232,7 +232,7 @@ def test_online_offline_handshake(tmp_path) -> None:
     Node, NetPolicy, Client, _mcp, _cli = _import_stack()
 
     db_path = str(tmp_path / "handshake.db")
-    node = Node(name="local", db_path=db_path, policy=NetPolicy(netmode="localhost"), port=0)
+    node = Node(node_name="local", db_path=db_path, net_policy=NetPolicy(netmode="localhost"), port=0)
     cb = _CallbackController()
 
     try:
@@ -268,7 +268,7 @@ def test_two_phase_lease_crash_recovery(tmp_path) -> None:
     Node, NetPolicy, Client, _mcp, _cli = _import_stack()
 
     db_path = str(tmp_path / "lease.db")
-    node = Node(name="local", db_path=db_path, policy=NetPolicy(netmode="localhost"), port=0)
+    node = Node(node_name="local", db_path=db_path, net_policy=NetPolicy(netmode="localhost"), port=0)
 
     with _running_node(node):
         client = Client(node.url)
@@ -295,7 +295,7 @@ def test_hard_delete_on_read_sqlite(tmp_path) -> None:
     Node, NetPolicy, Client, _mcp, _cli = _import_stack()
 
     db_path = str(tmp_path / "ephemeral.db")
-    node = Node(name="local", db_path=db_path, policy=NetPolicy(netmode="localhost"), port=0)
+    node = Node(node_name="local", db_path=db_path, net_policy=NetPolicy(netmode="localhost"), port=0)
 
     with _running_node(node):
         client = Client(node.url)
@@ -319,7 +319,7 @@ def test_body_1001_rejected_with_validation_error(tmp_path) -> None:
         validate_envelope({"sender": "agent1", "recipient": "agent2", "body": "a" * 1001})
 
     db_path = str(tmp_path / "limit.db")
-    node = Node(name="local", db_path=db_path, policy=NetPolicy(netmode="localhost"), port=0)
+    node = Node(node_name="local", db_path=db_path, net_policy=NetPolicy(netmode="localhost"), port=0)
 
     with _running_node(node):
         client = Client(node.url)
@@ -331,5 +331,5 @@ def test_cli_doctor_and_mcp_import() -> None:
     """Verify jchat.cli.main(['doctor']) exits 0 and jchat.mcp is usable."""
     _Node, _NetPolicy, _Client, mcp, cli = _import_stack()
 
-    assert callable(getattr(mcp, "main", None))
+    assert callable(getattr(mcp, "serve_mcp", None))
     assert cli.main(["doctor"]) == 0

@@ -176,7 +176,7 @@ class Client:
         agent: str,
         limit: int = 20,
         priority: str | None = None,
-        lease_s: int = DEFAULT_LEASE_S,
+        lease_s: float = DEFAULT_LEASE_S,
     ) -> list[dict[str, Any]]:
         validate_name(agent, "agent")
         if limit <= 0:
@@ -188,7 +188,7 @@ class Client:
         payload: dict[str, Any] = {
             "agent": agent,
             "limit": int(limit),
-            "lease_s": int(lease_s),
+            "lease_s": float(lease_s),
         }
         if priority is not None:
             payload["priority"] = priority

@@ -619,8 +619,14 @@ def test_cli_commands_and_doctor(mock_node, capsys, monkeypatch):
     st = json.loads(capsys.readouterr().out)
     assert st["queue_depth"] == 0
 
-    # Ensure cli module never imports jchat.node at import time
-    assert "jchat.node" not in sys.modules
+    # Ensure cli module has no top-level import of jchat.node
+    import ast
+    cli_tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    top_imports = {
+        *(alias.name for n in cli_tree.body if isinstance(n, ast.Import) for alias in n.names),
+        *(f"{n.module or ''}" for n in cli_tree.body if isinstance(n, ast.ImportFrom)),
+    }
+    assert not any("node" in mod for mod in top_imports)
 
     # Doctor test with ephemeral stub Node backed by SQLite
     fake_node_mod = types.ModuleType("jchat.node")

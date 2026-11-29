@@ -541,7 +541,7 @@ def test_ingest_remote_push_and_inbound_policy_enforcement(tmp_path: Path) -> No
         assert code == 403
         assert res["error"] == "auth_error"
 
-    # Ingest enforces hop_ttl >= 1 and strips @node when matching local node_name
+    # Ingest rejects invalid hop_ttl (> MAX_HOP_TTL or < 0), accepts 0/1, forces hop_ttl=0, and strips @node
     with Node(db_path=tmp_path / "p3.db", port=0, node_name="node-b") as n3:
         code, bad_hop = _http_json(
             f"{n3.url}/ingest",
@@ -549,8 +549,8 @@ def test_ingest_remote_push_and_inbound_policy_enforcement(tmp_path: Path) -> No
             payload={
                 "sender": "a@node-a",
                 "recipient": "bob@node-b",
-                "body": "hop0",
-                "hop_ttl": 0,
+                "body": "hop2",
+                "hop_ttl": 2,
             },
         )
         assert code == 400
@@ -562,7 +562,7 @@ def test_ingest_remote_push_and_inbound_policy_enforcement(tmp_path: Path) -> No
                 "sender": "a@node-a",
                 "recipient": "bob@node-b",
                 "body": "from-peer",
-                "hop_ttl": 1,
+                "hop_ttl": 0,
             },
         )
         assert code == 200

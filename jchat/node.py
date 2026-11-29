@@ -920,9 +920,9 @@ class Node:
 
     def handle_ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
         env = validate_envelope(payload)
-        if env.hop_ttl < 1 or env.hop_ttl > MAX_HOP_TTL:
+        if env.hop_ttl < 0 or env.hop_ttl > MAX_HOP_TTL:
             raise ValidationError("hop_ttl exhausted or invalid")
-        env.hop_ttl -= 1
+        env.hop_ttl = 0  # ingested envelopes stay local; never forward again
 
         if "@" in env.recipient and not env.recipient.startswith("@"):
             target_agent, target_node = env.recipient.rsplit("@", 1)
