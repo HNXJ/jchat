@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -617,3 +617,74 @@ def test_wal_mode_unregister_remote_mesh_fallback_and_max_request_bytes(
     code, too_big = _http_json(f"{node.url}/send", method="POST", payload=big_payload)
     assert code == 400
     assert too_big["error"] == "payload_too_large"
+
+
+def test_callback_ssrf_and_redirect_refused_and_bool_pid_rejected(tmp_path: Path, node: Node) -> None:
+    # Non-loopback callback_url must be refused with 400
+    for bad_cb in ("http://169.254.169.254/latest/meta-data/", "http://192.168.1.50:8080/ping", "http://example.com/ping"):
+        code, res = _http_json(
+            f"{node.url}/register",
+            method="POST",
+            payload={"agent": "ssrf-agent", "callback_url": bad_cb},
+        )
+        assert code == 400 and res["error"] == "validation_error", (bad_cb, code, res)
+
+    # Boolean pid must be refused with 400
+    code, res = _http_json(
+        f"{node.url}/register",
+        method="POST",
+        payload={"agent": "bool-agent", "pid": True},
+    )
+    assert code == 400 and res["error"] == "validation_error"
+
+    # Loopback callback returning 307 redirect must fail probe (never follow redirect)
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(307)
+            self.send_header("Location", "http://169.254.169.254/")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self.do_POST()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cb_url = f"http://127.0.0.1:{srv.server_address[1]}/ping"
+        code, reg = _http_json(
+            f"{node.url}/register",
+            method="POST",
+            payload={"agent": "redir-agent", "callback_url": cb_url},
+        )
+        assert code == 200 and reg["online"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_node_from_env_and_explicit_netmode_no_split_brain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JCHAT_NETMODE", "allowlist")
+    monkeypatch.setenv("JCHAT_KEY", "env-key")
+    monkeypatch.setenv("JCHAT_ALLOW_IPS", "127.0.0.1")
+    monkeypatch.setenv("JCHAT_NODE", "env-node")
+    monkeypatch.setenv("JCHAT_DB", str(tmp_path / "env.db"))
+
+    n = Node.from_env(port=0)
+    try:
+        assert n.node_name == "env-node"
+        assert n.netmode == "allowlist"
+        assert n.net_policy.netmode == "allowlist"
+    finally:
+        n.stop()
+
+    # Explicit localhost Node ignores env JCHAT_NETMODE instead of split-braining
+    explicit = Node(db_path=tmp_path / "explicit.db", port=0, node_name="local", netmode="localhost")
+    try:
+        assert explicit.netmode == "localhost"
+        assert explicit.net_policy.netmode == "localhost"
+    finally:
+        explicit.stop()

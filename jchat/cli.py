@@ -71,10 +71,10 @@ def _shutdown_node(node: Any) -> None:
 def _cmd_serve(args: argparse.Namespace) -> int:
     node_mod = importlib.import_module("jchat.node")
     Node = getattr(node_mod, "Node")
-    kwargs: dict[str, Any] = {"port": args.port}
-    if args.db is not None:
-        kwargs["db_path"] = args.db
-    node = Node(**kwargs)
+    port = args.port if args.port is not None else None
+    node = Node.from_env(db_path=args.db, port=port) if hasattr(Node, "from_env") else Node(
+        db_path=args.db, port=args.port or DEFAULT_PORT
+    )
     try:
         if hasattr(node, "serve_forever") and callable(node.serve_forever):
             url = getattr(node, "url", None) or f"http://127.0.0.1:{getattr(node, 'port', args.port)}"
@@ -167,6 +167,23 @@ def _cmd_status(args: argparse.Namespace) -> int:
             state = "online" if ag.get("online") else "offline"
             task = f" task={ag['task']}" if ag.get("task") else ""
             print(f"  {ag.get('agent', '?')}: {state}{task}")
+    return 0
+
+
+def _cmd_register(args: argparse.Namespace) -> int:
+    client = Client(url=args.url)
+    res = client.register(
+        args.agent,
+        callback_url=args.callback or "",
+        pid=args.pid,
+        task=args.task or "",
+        ref=args.ref or "",
+        unregister=bool(args.unregister),
+    )
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(f"agent={res.get('agent', args.agent)} online={res.get('online', False)}")
     return 0
 
 
@@ -317,9 +334,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = sub.add_parser("serve", help="run a jchat v0.2 node server")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--port", type=int, default=None)
     p.add_argument("--db", default=None, help="SQLite path (default env JCHAT_DB or ~/.jchat/jchat.db)")
     p.add_argument("--verbose", action="store_true")
+
+    p = sub.add_parser("register", help="register or unregister a live agent")
+    p.add_argument("agent")
+    p.add_argument("--callback", default="")
+    p.add_argument("--pid", type=int, default=None)
+    p.add_argument("--task", default="")
+    p.add_argument("--ref", default="")
+    p.add_argument("--unregister", action="store_true")
+    p.add_argument("--url", default=None)
+    p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("send", help="send a signal or pointer message")
     p.add_argument("recipient")
@@ -340,7 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent", default=None)
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--priority", default=None, choices=PRIORITIES)
-    p.add_argument("--lease-s", type=int, default=DEFAULT_LEASE_S)
+    p.add_argument("--lease-s", type=float, default=float(DEFAULT_LEASE_S))
     p.add_argument("--ack", action="store_true", help="acknowledge read after printing")
     p.add_argument("--raw", action="store_true", help="print plain summary without untrusted wrapper")
     p.add_argument("--url", default=None)
@@ -393,6 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _DISPATCH = {
     "serve": _cmd_serve,
+    "register": _cmd_register,
     "send": _cmd_send,
     "pull": _cmd_pull,
     "ack": _cmd_ack,

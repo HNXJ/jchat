@@ -331,7 +331,9 @@ class TestPushPeer:
                     self.end_headers()
                     self.wfile.write(b'{"error":"busy"}')
                     return
-                receiver_policy.check_inbound(self.client_address[0], self.headers, raw)
+                receiver_policy.check_inbound(
+                    self.client_address[0], self.headers, raw, method="POST", path="/ingest"
+                )
                 payload = json.loads(raw.decode("utf-8"))
                 attempts.append(payload)
                 self.send_response(200)
@@ -419,3 +421,31 @@ class TestPushPeer:
         )
         with pytest.raises(DeliveryError, match="node_unreachable"):
             sender.push_peer("dead", {"id": "msg-999", "hop_ttl": 1})
+
+    def test_push_peer_refuses_redirects_and_binds_method_path(self) -> None:
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.send_response(307)
+                self.send_header("Location", "http://169.254.169.254/")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            sender = NetPolicy(netmode="allowlist", key="mesh-key", allow_ips=("127.0.0.1",))
+            with pytest.raises(AuthError, match="redirect"):
+                sender.push_peer(f"http://127.0.0.1:{srv.server_address[1]}", {"id": "m1", "hop_ttl": 1})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Method/path bound HMAC cannot be replayed across endpoints
+        policy = NetPolicy(netmode="allowlist", key="mesh-key", allow_ips=("127.0.0.1",))
+        hdrs = policy.sign_headers(b"", method="GET", path="/health")
+        policy.verify_headers(hdrs, b"", method="GET", path="/health")
+        with pytest.raises(AuthError, match="signature"):
+            policy.verify_headers(hdrs, b"", method="GET", path="/status")

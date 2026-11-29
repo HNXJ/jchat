@@ -57,12 +57,15 @@ class Client:
         self.key: str | None = resolved_key or None
         self.timeout = float(timeout)
 
-    def _sign_headers(self, body: bytes) -> dict[str, str]:
+    def _sign_headers(self, body: bytes, method: str = "", path: str = "") -> dict[str, str]:
         if not self.key:
             return {}
         ts = str(int(time.time()))
         nonce = uuid.uuid4().hex
-        msg = f"{ts}.{nonce}.".encode("utf-8") + body
+        if method or path:
+            msg = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("utf-8") + body
+        else:
+            msg = f"{ts}.{nonce}.".encode("utf-8") + body
         sig = hmac.new(self.key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         return {
             "X-JChat-Ts": ts,
@@ -83,7 +86,8 @@ class Client:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         body_bytes = data if data is not None else b""
-        headers.update(self._sign_headers(body_bytes))
+        clean_path = urllib.parse.urlsplit(path).path
+        headers.update(self._sign_headers(body_bytes, method=method, path=clean_path))
 
         req = urllib.request.Request(target, data=data, headers=headers, method=method)
         try:

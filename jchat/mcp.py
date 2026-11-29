@@ -182,7 +182,7 @@ class MCPDispatcher:
             target = str(args.get("agent") or self.agent_id)
             limit = int(args["limit"]) if args.get("limit") is not None else 20
             priority = str(args["priority"]) if args.get("priority") is not None else None
-            lease_s = int(args["lease_s"]) if args.get("lease_s") is not None else DEFAULT_LEASE_S
+            lease_s = float(args["lease_s"]) if args.get("lease_s") is not None else float(DEFAULT_LEASE_S)
             auto_ack = True if args.get("auto_ack") is None else bool(args["auto_ack"])
 
             msgs = self.client.pull(target, limit=limit, priority=priority, lease_s=lease_s)
@@ -386,3 +386,19 @@ def serve_mcp(
         finally:
             httpd.server_close()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Run the jchat MCP stdio server.")
+    ap.add_argument("--agent", default=None)
+    ap.add_argument("--url", default=None)
+    ap.add_argument("--no-register", action="store_true")
+    args = ap.parse_args(argv)
+    agent = args.agent or os.environ.get("JCHAT_AGENT") or "mcp-agent"
+    return serve_mcp(agent, url=args.url, register_on_start=not args.no_register)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

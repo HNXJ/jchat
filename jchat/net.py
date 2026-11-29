@@ -69,6 +69,24 @@ def _is_loopback_host(host: str) -> bool:
     return host.strip().lower() == "localhost"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so HMAC headers are never forwarded to unvalidated hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, f"redirect refused ({code})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _hmac_message(ts: str, nonce: str, raw_body: bytes, method: str = "", path: str = "") -> bytes:
+    if method or path:
+        prefix = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("utf-8")
+    else:
+        prefix = f"{ts}.{nonce}.".encode("utf-8")
+    return prefix + raw_body
+
+
 @dataclass(slots=True)
 class NetPolicy:
     """Network mode policy, IP/DNS mesh allowlist, HMAC auth, and peer forwarding."""
@@ -284,7 +302,7 @@ class NetPolicy:
                 raise AuthError(f"node_out_of_mesh: {hostname} resolved to disallowed IP {ip_str}")
         return url
 
-    def sign_headers(self, raw_body: bytes) -> dict[str, str]:
+    def sign_headers(self, raw_body: bytes, *, method: str = "", path: str = "") -> dict[str, str]:
         """Return HMAC-SHA256 authentication headers for *raw_body* (empty in keyless localhost)."""
         if self.netmode == "localhost" and not self.key:
             return {}
@@ -292,7 +310,7 @@ class NetPolicy:
             raise AuthError("missing shared secret key")
         ts = f"{time.time():.6f}"
         nonce = secrets.token_hex(16)
-        payload = f"{ts}.{nonce}.".encode("utf-8") + raw_body
+        payload = _hmac_message(ts, nonce, raw_body, method=method, path=path)
         sig = hmac.new(self.key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
         return {
             HEADER_TS: ts,
@@ -300,7 +318,9 @@ class NetPolicy:
             HEADER_SIG: sig,
         }
 
-    def verify_headers(self, headers: Mapping[str, str], raw_body: bytes) -> None:
+    def verify_headers(
+        self, headers: Mapping[str, str], raw_body: bytes, *, method: str = "", path: str = ""
+    ) -> None:
         """Verify HMAC-SHA256 headers, timestamp skew (±30s), and nonce replay cache."""
         if self.netmode == "localhost" and not self.key:
             return
@@ -330,7 +350,7 @@ class NetPolicy:
 
         expected = hmac.new(
             self.key.encode("utf-8"),
-            f"{ts_str}.{nonce}.".encode("utf-8") + raw_body,
+            _hmac_message(ts_str, nonce, raw_body, method=method, path=path),
             hashlib.sha256,
         ).hexdigest()
         if not hmac.compare_digest(sig, expected):
@@ -348,13 +368,21 @@ class NetPolicy:
                 del self._replay_cache[oldest_key]
             self._replay_cache[nonce] = now
 
-    def check_inbound(self, client_ip: str, headers: Mapping[str, str], raw_body: bytes) -> None:
+    def check_inbound(
+        self,
+        client_ip: str,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+        *,
+        method: str = "",
+        path: str = "",
+    ) -> None:
         """Enforce mesh IP allowlist and HMAC authentication on an inbound request."""
         if not self.is_ip_allowed(client_ip):
             if self.netmode == "localhost":
                 raise AuthError("node_out_of_mesh: localhost mode")
             raise AuthError(f"node_out_of_mesh: {client_ip}")
-        self.verify_headers(headers, raw_body)
+        self.verify_headers(headers, raw_body, method=method, path=path)
 
     def _resolve_target_url(self, target_node: str) -> str:
         """Resolve a node name or direct URL to its base HTTP(S) URL."""
@@ -375,7 +403,6 @@ class NetPolicy:
             raise ValidationError("hop_ttl must be >= 1 to forward")
 
         base_url = self._resolve_target_url(target_node)
-        self.validate_peer_url(base_url)
 
         forwarded = dict(envelope)
         forwarded["hop_ttl"] = 0
@@ -384,15 +411,21 @@ class NetPolicy:
 
         last_err: Exception | None = None
         for attempt in range(len(RETRY_BACKOFFS_S) + 1):
-            headers = {"Content-Type": "application/json", **self.sign_headers(raw_body)}
+            self.validate_peer_url(base_url)
+            headers = {
+                "Content-Type": "application/json",
+                **self.sign_headers(raw_body, method="POST", path="/ingest"),
+            }
             req = urllib.request.Request(endpoint, data=raw_body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_s) as resp:
                     body = resp.read().decode("utf-8")
                     return json.loads(body) if body else {}
             except urllib.error.HTTPError as exc:
                 if exc.code in (401, 403):
                     raise AuthError(f"peer rejected auth ({exc.code})") from exc
+                if 300 <= exc.code < 400:
+                    raise AuthError(f"peer redirect refused ({exc.code})") from exc
                 if 400 <= exc.code < 500:
                     raise ValidationError(f"peer rejected payload ({exc.code})") from exc
                 last_err = exc

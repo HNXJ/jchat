@@ -36,7 +36,7 @@ jchat status                                         # node, agents, queue depth
 from jchat import Client, NetPolicy, Node, wrap_untrusted
 
 policy = NetPolicy(netmode="localhost")
-with Node(name="local", db_path="/tmp/jchat.db", policy=policy, port=0) as node:
+with Node(node_name="local", db_path="/tmp/jchat.db", net_policy=policy, port=0) as node:
     client = Client(node.url)
     client.send(sender="agent-a", recipient="agent-b", kind="notify", body="done", ref="git:HEAD")
     for msg in client.pull("agent-b"):

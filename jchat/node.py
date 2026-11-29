@@ -103,6 +103,16 @@ def _validate_bind_host(host: str, netmode: str) -> str:
     return unbracketed
 
 
+def _is_loopback_callback_host(hostname: str) -> bool:
+    if hostname.lower() == "localhost":
+        return True
+    unbracketed = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+    try:
+        return ipaddress.ip_address(unbracketed).is_loopback
+    except ValueError:
+        return False
+
+
 def _validate_callback_url(url: str) -> str:
     if not url:
         return ""
@@ -115,11 +125,23 @@ def _validate_callback_url(url: str) -> str:
         raise ValidationError(f"invalid callback_url port: {url!r}") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValidationError(f"callback_url must be http(s)://host[:port], got {url!r}")
+    if not _is_loopback_callback_host(parts.hostname):
+        raise ValidationError(f"callback_url must target loopback only, got {parts.hostname!r}")
     if parts.username or parts.password:
         raise ValidationError("callback_url must not carry credentials")
     if port is not None and not (1 <= port <= 65535):
         raise ValidationError("callback_url port out of range")
     return url
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects on loopback callback probes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, f"redirect refused ({code})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 class _LocalhostFallbackPolicy:
@@ -130,7 +152,13 @@ class _LocalhostFallbackPolicy:
         self.netmode = "localhost"
 
     def check_inbound(
-        self, client_ip: str, headers: Any = None, raw_body: bytes = b""
+        self,
+        client_ip: str,
+        headers: Any = None,
+        raw_body: bytes = b"",
+        *,
+        method: str = "",
+        path: str = "",
     ) -> None:
         try:
             ip = ipaddress.ip_address(client_ip)
@@ -486,7 +514,7 @@ class Store:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                 return Store._verify_ping_response(resp.status, resp.read(), nonce)
         except urllib.error.HTTPError as exc:
             if exc.code != 405:
@@ -500,7 +528,7 @@ class Store:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(get_req, timeout=timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(get_req, timeout=timeout) as resp:
                 return Store._verify_ping_response(resp.status, resp.read(), nonce)
         except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
             return False
@@ -569,11 +597,16 @@ class _NodeHandler(BaseHTTPRequestHandler):
             raise ValidationError("payload_too_large")
         return data
 
-    def _check_policy(self, raw_body: bytes) -> None:
+    def _check_policy(self, raw_body: bytes, method: str = "", path: str = "") -> None:
         policy = self.server.node.net_policy
         if policy is not None:
             client_ip = self.client_address[0]
-            policy.check_inbound(client_ip, self.headers, raw_body)
+            try:
+                policy.check_inbound(
+                    client_ip, self.headers, raw_body, method=method, path=path
+                )
+            except TypeError:
+                policy.check_inbound(client_ip, self.headers, raw_body)
 
     def _parse_json_object(self, raw_body: bytes) -> dict[str, Any]:
         if not raw_body:
@@ -602,8 +635,8 @@ class _NodeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
-            self._check_policy(b"")
             path = urllib.parse.urlsplit(self.path).path
+            self._check_policy(b"", method="GET", path=path)
             if path == "/health":
                 self._send_json(200, self.server.node.health())
                 return
@@ -627,9 +660,9 @@ class _NodeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            raw_body = self._read_raw_body()
-            self._check_policy(raw_body)
             path = urllib.parse.urlsplit(self.path).path
+            raw_body = self._read_raw_body()
+            self._check_policy(raw_body, method="POST", path=path)
             payload = self._parse_json_object(raw_body)
             node = self.server.node
 
@@ -684,28 +717,52 @@ class Node:
         self.store = Store(db_path)
 
         if net_policy is None:
-            self.net_policy = self._default_net_policy(node_name, netmode)
+            self.net_policy = self._default_net_policy(self.host, node_name, netmode)
         else:
             self.net_policy = net_policy
+            self.netmode = getattr(net_policy, "netmode", netmode)
 
         self._lock = threading.Lock()
         self._server: _JChatHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    @classmethod
+    def from_env(
+        cls,
+        db_path: str | Path | None = None,
+        port: int | None = None,
+        max_request_bytes: int = 16384,
+    ) -> Node:
+        """Construct a Node configured from JCHAT_* environment variables."""
+        from .net import NetPolicy
+
+        policy = NetPolicy.from_env()
+        resolved_port = (
+            int(port) if port is not None else int(os.environ.get("JCHAT_PORT", str(DEFAULT_PORT)))
+        )
+        resolved_db = db_path if db_path is not None else os.environ.get("JCHAT_DB")
+        return cls(
+            db_path=resolved_db,
+            host=policy.bind_host,
+            port=resolved_port,
+            node_name=policy.node,
+            netmode=policy.netmode,
+            net_policy=policy,
+            max_request_bytes=max_request_bytes,
+        )
+
     @staticmethod
-    def _default_net_policy(node_name: str, netmode: str) -> Any:
+    def _default_net_policy(host: str, node_name: str, netmode: str) -> Any:
         try:
             from .net import NetPolicy
         except ImportError:
             if netmode != "localhost":
                 raise AuthError(f"netmode {netmode!r} requires jchat.net") from None
             return _LocalhostFallbackPolicy(node_name=node_name)
-        if netmode != "localhost" and not os.environ.get("JCHAT_NETMODE"):
-            try:
-                return NetPolicy.from_env({**os.environ, "JCHAT_NETMODE": netmode})
-            except TypeError:
-                return NetPolicy.from_env()
-        return NetPolicy.from_env()
+        if netmode == "localhost":
+            return NetPolicy(netmode="localhost", bind_host=host, node=node_name)
+        env = {**os.environ, "JCHAT_NETMODE": netmode, "JCHAT_BIND": host, "JCHAT_NODE": node_name}
+        return NetPolicy.from_env(env)
 
     @property
     def url(self) -> str:
@@ -808,6 +865,8 @@ class Node:
             return {"ok": True, "agent": agent, "online": False, "unregistered": removed}
         callback_url = str(payload.get("callback_url") or "")
         pid_raw = payload.get("pid")
+        if isinstance(pid_raw, bool):
+            raise ValidationError("pid must be an integer, not bool")
         pid = int(pid_raw) if pid_raw is not None else None
         task = str(payload.get("task") or "")
         ref = str(payload.get("ref") or "")

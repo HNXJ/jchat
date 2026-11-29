@@ -105,10 +105,15 @@ def install_hooks(
 
     default_url = f"http://127.0.0.1:{DEFAULT_PORT}"
     clean_url = (url or default_url).rstrip("/")
+    if not clean_url.startswith(("http://", "https://")) or any(c.isspace() for c in clean_url):
+        raise ValidationError(f"invalid hook url: {url!r}")
+    import shlex
+    q_agent = shlex.quote(agent_id)
+    q_url = shlex.quote(clean_url)
     hook_cmd = (
-        f"jchat hook --agent {agent_id}"
+        f"jchat hook --agent {q_agent}"
         if clean_url == default_url
-        else f"jchat hook --agent {agent_id} --url {clean_url}"
+        else f"jchat hook --agent {q_agent} --url {q_url}"
     )
 
     hooks_obj = data.get("hooks")

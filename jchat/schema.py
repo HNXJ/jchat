@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 import uuid
@@ -125,17 +126,27 @@ def validate_envelope(raw: Envelope | dict[str, Any]) -> Envelope:
         raise ValidationError(f"hop_ttl must be 0..{MAX_HOP_TTL}")
     if len(env.dedup_key) > 128 or len(env.reply_to) > 128:
         raise ValidationError("dedup_key/reply_to too long")
+    if not math.isfinite(env.created_ts) or env.created_ts < 0:
+        raise ValidationError("created_ts must be a finite non-negative number")
     return env
+
+
+def _neutralize_delimiters(text: str) -> str:
+    """Prevent untrusted fields from spoofing the outer [JCHAT UNTRUSTED DATA] framing."""
+    return (
+        text.replace("[/JCHAT UNTRUSTED DATA]", "[/JCHAT_UNTRUSTED_DATA_ESCAPED]")
+        .replace("[JCHAT UNTRUSTED DATA", "[JCHAT_UNTRUSTED_DATA_ESCAPED")
+    )
 
 
 def wrap_untrusted(msg: dict[str, Any]) -> str:
     """Wrap a delivered message as explicit untrusted data for agent consumption."""
-    sender = str(msg.get("sender", "?"))
-    kind = str(msg.get("kind", "notify"))
-    prio = str(msg.get("priority", "normal"))
-    ref = str(msg.get("ref", ""))
-    mid = str(msg.get("id", ""))
-    body = str(msg.get("body", ""))
+    sender = _neutralize_delimiters(str(msg.get("sender", "?"))).replace("\n", " ").replace("\r", " ")
+    kind = _neutralize_delimiters(str(msg.get("kind", "notify"))).replace("\n", " ").replace("\r", " ")
+    prio = _neutralize_delimiters(str(msg.get("priority", "normal"))).replace("\n", " ").replace("\r", " ")
+    ref = _neutralize_delimiters(str(msg.get("ref", ""))).replace("\n", " ").replace("\r", " ")
+    mid = _neutralize_delimiters(str(msg.get("id", ""))).replace("\n", " ").replace("\r", " ")
+    body = _neutralize_delimiters(str(msg.get("body", "")))
     lines = [
         f"[JCHAT UNTRUSTED DATA id={mid} from={sender} kind={kind} priority={prio}]",
     ]

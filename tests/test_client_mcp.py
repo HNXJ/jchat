@@ -68,7 +68,7 @@ def start_mock_node(
             self.end_headers()
             self.wfile.write(raw)
 
-        def _check_auth(self, body_bytes: bytes) -> bool:
+        def _check_auth(self, method: str, path: str, body_bytes: bytes) -> bool:
             if not state.required_key:
                 return True
             ts = self.headers.get("X-JChat-Ts")
@@ -77,7 +77,8 @@ def start_mock_node(
             if not ts or not nonce or not sig:
                 self._send_json(401, {"error": "missing_hmac"})
                 return False
-            msg = f"{ts}.{nonce}.".encode("utf-8") + body_bytes
+            clean_path = urllib.parse.urlsplit(path).path
+            msg = f"{ts}.{nonce}.{method.upper()}.{clean_path}.".encode("utf-8") + body_bytes
             expected = hmac.new(
                 state.required_key.encode("utf-8"), msg, hashlib.sha256
             ).hexdigest()
@@ -106,7 +107,7 @@ def start_mock_node(
                 state.events.append(f"{method} {path}")
 
         def do_GET(self) -> None:
-            if not self._check_auth(b""):
+            if not self._check_auth("GET", self.path, b""):
                 return
             self._record("GET", self.path, b"", {})
             if state.forced_error:
@@ -140,7 +141,7 @@ def start_mock_node(
 
         def do_POST(self) -> None:
             raw, data = self._read_body()
-            if not self._check_auth(raw):
+            if not self._check_auth("POST", self.path, raw):
                 return
             self._record("POST", self.path, raw, data)
             if state.forced_error:
@@ -337,7 +338,7 @@ def test_client_hmac_headers_and_error_mapping():
         assert "x-jchat-nonce" in hdrs
         expected_sig = hmac.new(
             b"top-secret-key",
-            f"{hdrs['x-jchat-ts']}.{hdrs['x-jchat-nonce']}.".encode("utf-8") + post_reqs[0]["body"],
+            f"{hdrs['x-jchat-ts']}.{hdrs['x-jchat-nonce']}.POST./send.".encode("utf-8") + post_reqs[0]["body"],
             hashlib.sha256,
         ).hexdigest()
         assert hdrs["x-jchat-sig"] == expected_sig
@@ -782,4 +783,10 @@ def test_install_hooks_edge_cases_and_cli_subcommands(tmp_path, mock_node, capsy
     assert cli.main(["install-hooks", "claude", "--agent", "cli-agent", "--settings-path", str(cfg)]) == 0
     assert cfg.exists()
     assert "installed claude hooks" in capsys.readouterr().out
+
+    # CLI register subcommand works and hook url rejects whitespace
+    assert cli.main(["register", "reg-agent", "--pid", str(os.getpid()), "--url", url, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["online"] is True
+    with pytest.raises(ValidationError):
+        hooks.install_hooks("claude", "cli-agent", url="http://127.0.0.1:8765 && evil", settings_path=cfg)
 
