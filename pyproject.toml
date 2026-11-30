@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jchat"
-version = "0.2.0"
-description = "Decentralized signal & notification bus for coordinating AI agents (Python API, CLI, MCP)."
+version = "0.2.1"
+description = "Single-file, single-process localhost signal and @tag notification bus for AI agents."
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.11"
 dependencies = []
 license = "MIT"
 
 [project.scripts]
-jchat = "jchat.cli:main"
+jchat = "jchat:main"
 
 [tool.setuptools]
-packages = ["jchat"]
+py-modules = ["jchat"]
