@@ -362,7 +362,7 @@ class BusStore:
             )
             self._conn.commit()
             deleted = cur.rowcount > 0
-            if deleted or msg_id in self._receipts:
+            if deleted:
                 self._record_receipt(msg_id, "read")
             return {"id": msg_id, "status": "read", "deleted": deleted}
 
@@ -458,8 +458,11 @@ class LocalBus:
                     elif parsed.path == "/wait":
                         qs = urllib.parse.parse_qs(parsed.query)
                         agent = (qs.get("agent") or [""])[0]
-                        timeout = float((qs.get("timeout") or [str(MAX_WAIT_CHUNK_S)])[0])
-                        limit = int((qs.get("limit") or ["20"])[0])
+                        try:
+                            timeout = float((qs.get("timeout") or [str(MAX_WAIT_CHUNK_S)])[0])
+                            limit = int((qs.get("limit") or ["20"])[0])
+                        except (ValueError, TypeError):
+                            raise ValidationError("invalid numeric wait parameter") from None
                         ack = (qs.get("ack") or ["1"])[0] != "0"
                         msgs = store.wait_for(agent, timeout=timeout, limit=limit, ack=ack)
                         self._reply(200, {"messages": msgs})
@@ -482,6 +485,11 @@ class LocalBus:
                 try:
                     data = self._read_json()
                     if parsed.path == "/send":
+                        raw_ttl = data.get("ttl_s")
+                        try:
+                            ttl_s = int(raw_ttl) if raw_ttl is not None else DEFAULT_TTL_S
+                        except (ValueError, TypeError):
+                            raise ValidationError("invalid ttl_s") from None
                         res = store.send(
                             sender=str(data.get("sender") or ""),
                             recipient=str(data.get("recipient") or ""),
@@ -489,18 +497,25 @@ class LocalBus:
                             kind=str(data.get("kind") or "notify"),
                             ref=str(data.get("ref") or ""),
                             priority=str(data.get("priority") or "normal"),
-                            ttl_s=int(data.get("ttl_s") if data.get("ttl_s") is not None else DEFAULT_TTL_S),
+                            ttl_s=ttl_s,
                             dedup_key=str(data.get("dedup_key") or ""),
                             reply_to=str(data.get("reply_to") or ""),
                             require_online=bool(data.get("require_online", False)),
                         )
                         self._reply(200, res)
                     elif parsed.path == "/pull":
+                        raw_limit = data.get("limit")
+                        raw_lease = data.get("lease_s")
+                        try:
+                            limit = int(raw_limit) if raw_limit is not None else 20
+                            lease_s = float(raw_lease) if raw_lease is not None else DEFAULT_LEASE_S
+                        except (ValueError, TypeError):
+                            raise ValidationError("invalid numeric pull parameter") from None
                         msgs = store.pull(
                             agent=str(data.get("agent") or ""),
-                            limit=int(data.get("limit") or 20),
+                            limit=limit,
                             priority=data.get("priority"),
-                            lease_s=float(data.get("lease_s") or DEFAULT_LEASE_S),
+                            lease_s=lease_s,
                             ack=bool(data.get("ack", False)),
                         )
                         self._reply(200, {"messages": msgs})
@@ -966,11 +981,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{'removed' if args.remove else 'installed'} jchat hooks for {args.harness} -> {path}")
             return 0
         if args.cmd == "status":
-            target = (
-                (args.url or default_url()).rstrip("/")
-                if args.no_start
-                else ensure_running(args.url, state_dir=sdir)
-            )
+            if args.no_start:
+                raw_url = (args.url or default_url()).rstrip("/")
+                parsed_u = urllib.parse.urlsplit(raw_url)
+                host = validate_loopback_host(parsed_u.hostname or DEFAULT_HOST)
+                target = f"http://{host}:{int(parsed_u.port or DEFAULT_PORT)}"
+            else:
+                target = ensure_running(args.url, state_dir=sdir)
             st = _http_json(target, "/status")
             print(json.dumps(st) if args.json else f"pid={st['pid']} queue_depth={st['queue_depth']} online={st['online_agents']}")
             return 0

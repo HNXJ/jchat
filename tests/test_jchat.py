@@ -86,6 +86,15 @@ def test_direct_and_at_tag_routing_dedup_and_bounds(tmp_path: Path) -> None:
         with pytest.raises(jchat.ValidationError, match="secrets"):
             bus.store.send(sender="codex", recipient="agy", body="hi", ref="https://example.com?token=abc")
 
+        wrong_ack = bus.store.ack(res["ids"][0], "wrong-agent")
+        assert wrong_ack["deleted"] is False
+        assert bus.store.receipt(res["ids"][0])["status"] == "queued"
+
+        with pytest.raises(jchat.ValidationError):
+            jchat._http_json(bus.url, "/pull", {"agent": "agy", "limit": 0})
+        with pytest.raises(jchat.ValidationError):
+            jchat._http_json(bus.url, "/send", {"sender": "codex", "recipient": "agy", "ttl_s": "bad"})
+
 
 def test_event_wait_wakes_immediately_and_tracks_online(tmp_path: Path) -> None:
     with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
