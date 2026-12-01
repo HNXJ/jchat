@@ -199,6 +199,125 @@ def test_tag_wakes_waiter_without_direct_recipient(tmp_path: Path) -> None:
         assert got[0]["body"] == "notice for @agy"
 
 
+def _wait_pid_exit(pid: int, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            waited, _ = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                return
+        except ChildProcessError:
+            pass
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    pytest.fail(f"process {pid} did not exit within {timeout}s")
+
+
+def test_persistent_messaging_across_graceful_restart(tmp_path: Path) -> None:
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    db_path = tmp_path / "bus.db"
+    pid1: int | None = None
+    pid2: int | None = None
+    try:
+        jchat.ensure_running(url, state_dir=tmp_path, db_path=db_path)
+        pid1 = int(jchat._http_json(url, "/status")["pid"])
+        sent = jchat._http_json(url, "/send", {"sender": "claude", "recipient": "agy", "body": "persist across restart"})
+
+        os.kill(pid1, signal.SIGTERM)
+        _wait_pid_exit(pid1)
+        pid1 = None
+
+        jchat.ensure_running(url, state_dir=tmp_path, db_path=db_path)
+        pid2 = int(jchat._http_json(url, "/status")["pid"])
+        pulled = jchat._http_json(url, "/pull", {"agent": "agy", "ack": True})["messages"]
+        assert len(pulled) == 1
+        assert pulled[0]["id"] == sent["id"]
+        assert pulled[0]["body"] == "persist across restart"
+        assert jchat._http_json(url, "/status")["queue_depth"] == 0
+    finally:
+        for pid in (pid1, pid2):
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+
+def test_crash_recovery_after_sigkill(tmp_path: Path) -> None:
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    db_path = tmp_path / "bus.db"
+    pid1: int | None = None
+    pid2: int | None = None
+    try:
+        jchat.ensure_running(url, state_dir=tmp_path, db_path=db_path)
+        pid1 = int(jchat._http_json(url, "/status")["pid"])
+        jchat._http_json(url, "/send", {"sender": "claude", "recipient": "agy", "body": "after sigkill"})
+
+        os.kill(pid1, signal.SIGKILL)
+        _wait_pid_exit(pid1)
+        killed_pid = pid1
+        pid1 = None
+
+        jchat.ensure_running(url, state_dir=tmp_path, db_path=db_path)
+        pid2 = int(jchat._http_json(url, "/status")["pid"])
+        assert pid2 != killed_pid
+        assert int((tmp_path / f"jchat-{port}.daemon.lock").read_text(encoding="utf-8").strip()) == pid2
+        pulled = jchat._http_json(url, "/pull", {"agent": "agy", "ack": True})["messages"]
+        assert [m["body"] for m in pulled] == ["after sigkill"]
+    finally:
+        for pid in (pid1, pid2):
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+
+def test_lease_expiry_redelivers_unacked_message(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        sent = bus.store.send(sender="claude", recipient="agy", body="lease-test")
+        first = bus.store.pull("agy", lease_s=0.15, ack=False)
+        assert [m["id"] for m in first] == [sent["id"]]
+        assert bus.store.receipt(sent["id"])["status"] == "delivered"
+
+        assert bus.store.pull("agy", lease_s=0.15, ack=False) == []
+        time.sleep(0.2)
+
+        redelivered = bus.store.pull("agy", ack=True)
+        assert [m["id"] for m in redelivered] == [sent["id"]]
+        assert bus.store.status()["queue_depth"] == 0
+        assert bus.store.receipt(sent["id"])["status"] == "read"
+
+
+def test_concurrent_multi_sender_multi_recipient_delivery(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        expected = {f"msg-s{s}-{k} @claude" for s in range(5) for k in range(4)}
+
+        def _send_batch(idx: int) -> None:
+            for k in range(4):
+                jchat._http_json(
+                    bus.url,
+                    "/send",
+                    {"sender": f"s{idx}", "recipient": "agy", "body": f"msg-s{idx}-{k} @claude"},
+                )
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(_send_batch, range(5)))
+
+        agy_msgs = jchat._http_json(bus.url, "/pull", {"agent": "agy", "limit": 50, "ack": True})["messages"]
+        claude_msgs = jchat._http_json(bus.url, "/pull", {"agent": "claude", "limit": 50, "ack": True})["messages"]
+        assert {m["body"] for m in agy_msgs} == expected
+        assert {m["body"] for m in claude_msgs} == expected
+        assert len(agy_msgs) == 20
+        assert len(claude_msgs) == 20
+        assert bus.store.status()["queue_depth"] == 0
+
+
 def test_doctor_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert jchat.main(["doctor"]) == 0
     assert "DOCTOR: PASS" in capsys.readouterr().out
