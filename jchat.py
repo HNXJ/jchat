@@ -42,7 +42,8 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse")
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit")
+LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches the model; installs remove the entry
 AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
 SESSION_KEYS = ("session_id", "sessionId", "conversationId")  # hook stdin JSON: Claude, others, Antigravity
@@ -174,24 +175,22 @@ def session_address(role: str, suffix: str) -> str:
     return f"{role}.{suffix}" if suffix and "." not in role else role
 
 
-def _read_hook_session() -> str:
-    """Session suffix from the JSON a harness writes to hook stdin; empty when absent or unreadable."""
+def _read_hook_payload() -> dict[str, Any]:
+    """The JSON a harness writes to hook stdin; empty when absent or unreadable."""
     stream = sys.stdin
     try:
         if stream is None or stream.isatty():
-            return ""
+            return {}
         try:
             ready = select.select([stream], [], [], 0.25)[0]
         except (OSError, ValueError, TypeError):  # not selectable (in-memory stream): read it directly
             ready = [stream]
         if not ready:
-            return ""
+            return {}
         payload = json.loads(stream.read(65536) or "{}")
     except (OSError, ValueError):
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-    return next((session_suffix(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 class BusStore:
@@ -808,10 +807,10 @@ def install_hooks(
     hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}"
     hook_entry = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd}]}
 
-    for event in HOOK_EVENTS:
+    for event in HOOK_EVENTS + LEGACY_HOOK_EVENTS:
         entries = hooks_obj.get(event)
         cleaned = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
-        if remove:
+        if remove or event in LEGACY_HOOK_EVENTS:
             if cleaned:
                 hooks_obj[event] = cleaned
             else:
@@ -1125,7 +1124,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "hook":
             role = _agent_arg(args)
-            private = session_address(role, _read_hook_session())  # own inbox first, then the shared role inbox
+            payload = _read_hook_payload()
+            if args.format == "text" and (payload.get("hook_event_name") or payload.get("hookEventName")) == "PreToolUse":
+                return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
+            sid = next((session_suffix(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
+            private = session_address(role, sid)  # own inbox first, then the shared role inbox
             target = ensure_running(args.url, state_dir=sdir)
             msgs: list[dict[str, Any]] = []
             for addr in dict.fromkeys((private, role)):

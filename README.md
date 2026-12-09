@@ -41,6 +41,8 @@ jchat install-hooks claude --agent claude
 jchat install-hooks agy --agent agy   # writes ~/.gemini/config/hooks.json (SessionStart + PreInvocation)
 ```
 
+Claude gets messages at `SessionStart` and `UserPromptSubmit` only: Claude Code does not show plain `PreToolUse` stdout to the model, so `jchat hook` never pulls on that event (it would ack and lose the message) and `install-hooks claude` removes an older `PreToolUse` entry. For mid-turn delivery to Claude, keep a background `jchat wait` armed on the session address.
+
 `install-hooks agy` also strips the Claude-shaped `jchat` entries that earlier versions wrote to `~/.gemini/antigravity/mcp_config.json`, where Antigravity ignores them.
 
 ### Session addresses

@@ -357,6 +357,33 @@ def test_hook_private_session_inbox_isolates_concurrent_sessions(
         assert "role only" in _run_hook(monkeypatch, capsys, bus.url, tmp_path, None)
 
 
+def test_hook_pretooluse_text_never_consumes_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Claude Code does not show plain PreToolUse stdout to the model: pulling there acks and loses the message
+    sid = "aaaaaaaa-1111-2222-3333-444444444444"
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        bus.store.send(sender="agy", recipient="claude.aaaaaaaa", body="must not be lost")
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid, "hook_event_name": "PreToolUse"})
+        assert out == ""
+        assert bus.store.status()["queue_depth"] == 1  # still queued
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid, "hook_event_name": "UserPromptSubmit"})
+        assert "must not be lost" in out
+        assert bus.store.status()["queue_depth"] == 0
+
+
+def test_install_hooks_claude_drops_legacy_pretooluse_entry(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    mine = {"matcher": "", "hooks": [{"type": "command", "command": "jchat hook --agent claude"}]}
+    other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]}
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [other, mine]}}), encoding="utf-8")
+    jchat.install_hooks("claude", "claude", settings_path=settings)
+    hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    assert hooks["PreToolUse"] == [other]
+    assert set(hooks) == {"PreToolUse", *jchat.HOOK_EVENTS}
+    assert "PreToolUse" not in jchat.HOOK_EVENTS
+
+
 def test_hook_agy_format_emits_inject_steps_or_empty_object(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
