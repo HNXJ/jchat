@@ -46,7 +46,7 @@ HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse")
 AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
 SESSION_KEYS = ("session_id", "sessionId", "conversationId")  # hook stdin JSON: Claude, others, Antigravity
-SESSION_ENV = ("JCHAT_SESSION", "CLAUDE_CODE_SESSION_ID")
+SESSION_ENV = ("JCHAT_SESSION", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (

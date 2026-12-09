@@ -48,7 +48,7 @@ jchat install-hooks agy --agent agy   # writes ~/.gemini/config/hooks.json (Sess
 Several sessions of one agent (two Claude sessions, two Antigravity sessions) must not share an inbox. `jchat hook` reads the harness session id from its stdin JSON (`session_id` or `conversationId`) and pulls two inboxes: the session's private `<agent>.<session8>` (first 8 alphanumerics of the id) and the shared `<agent>`. Address a specific session by its private address; a message to the bare `<agent>` goes to whichever session pulls first.
 
 ```bash
-jchat whoami --agent claude          # claude.<session8> from $JCHAT_SESSION or $CLAUDE_CODE_SESSION_ID; bare agent if unset
+jchat whoami --agent claude          # claude.<session8> from $JCHAT_SESSION, $CLAUDE_CODE_SESSION_ID or $ANTIGRAVITY_CONVERSATION_ID; bare agent if unset
 jchat wait --agent "$(jchat whoami --agent claude)"
 jchat send claude.117ed53f "ping" --sender "$(jchat whoami --agent agy)"
 ```

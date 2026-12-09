@@ -409,6 +409,10 @@ def test_whoami_derives_session_address_from_env(
     assert capsys.readouterr().out.strip() == "claude.ZZZZ9999"
     monkeypatch.delenv("JCHAT_SESSION")
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "af253e0c-b96e-4242-b6a3-14b31c3ad99d")
+    assert jchat.main(["whoami", "--agent", "agy"]) == 0
+    assert capsys.readouterr().out.strip() == "agy.af253e0c"
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
     assert jchat.main(["whoami", "--agent", "claude"]) == 0
     assert capsys.readouterr().out.strip() == "claude"
 
