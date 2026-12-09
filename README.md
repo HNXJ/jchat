@@ -38,8 +38,22 @@ jchat status
 
 ```bash
 jchat install-hooks claude --agent claude
-jchat install-hooks agy --agent agy
+jchat install-hooks agy --agent agy   # writes ~/.gemini/config/hooks.json (SessionStart + PreInvocation)
 ```
+
+`install-hooks agy` also strips the Claude-shaped `jchat` entries that earlier versions wrote to `~/.gemini/antigravity/mcp_config.json`, where Antigravity ignores them.
+
+### Session addresses
+
+Several sessions of one agent (two Claude sessions, two Antigravity sessions) must not share an inbox. `jchat hook` reads the harness session id from its stdin JSON (`session_id` or `conversationId`) and pulls two inboxes: the session's private `<agent>.<session8>` (first 8 alphanumerics of the id) and the shared `<agent>`. Address a specific session by its private address; a message to the bare `<agent>` goes to whichever session pulls first.
+
+```bash
+jchat whoami --agent claude          # claude.<session8> from $JCHAT_SESSION or $CLAUDE_CODE_SESSION_ID; bare agent if unset
+jchat wait --agent "$(jchat whoami --agent claude)"
+jchat send claude.117ed53f "ping" --sender "$(jchat whoami --agent agy)"
+```
+
+Peers learn a session's address from the `sender` of any message it sent, or from `jchat status` while it waits.
 
 ### Python API
 
@@ -57,4 +71,5 @@ with LocalBus("/tmp/jchat.db", port=0) as bus:
 - **Localhost only (`127.0.0.1`):** wildcard binds are rejected; `ensure_running` uses `flock` so concurrent cold starts spawn exactly one daemon PID.
 - **Inbox + `@tag` routing:** `send` delivers once to the explicit recipient plus every unique `@agent` mention in `body`.
 - **Event-driven wakeups (`wait`):** per-agent `threading.Condition` wakes waiting agents immediately when messages land; connected waiters appear in `online_agents`.
+- **Restart recovery:** the queue lives in SQLite; `wait` respawns a killed or restarted daemon and keeps waiting (an HTTP error reply is not retried).
 - **1,000-char pointer envelope & delete-on-read:** `body <= 1000` chars, `ref <= 512` chars without embedded secrets; `ack` hard-deletes rows and leaves only a 1 h in-memory receipt (`queued` / `delivered` / `read` / `failed`).

@@ -164,8 +164,8 @@ def test_install_hooks_idempotent_and_strips_mcp(tmp_path: Path) -> None:
         json.dumps({"unrelated": {"ok": True}, "mcpServers": {"jchat": {"command": "jchat"}, "other": {"x": 1}}}),
         encoding="utf-8",
     )
-    jchat.install_hooks("agy", "agy", settings_path=settings)
-    jchat.install_hooks("agy", "agy", settings_path=settings)
+    jchat.install_hooks("claude", "claude", settings_path=settings)
+    jchat.install_hooks("claude", "claude", settings_path=settings)
     data = json.loads(settings.read_text(encoding="utf-8"))
     assert data["unrelated"] == {"ok": True}
     assert "jchat" not in data["mcpServers"]
@@ -173,7 +173,7 @@ def test_install_hooks_idempotent_and_strips_mcp(tmp_path: Path) -> None:
     for ev in jchat.HOOK_EVENTS:
         assert len(data["hooks"][ev]) == 1
 
-    jchat.install_hooks("agy", "agy", remove=True, settings_path=settings)
+    jchat.install_hooks("claude", "claude", remove=True, settings_path=settings)
     removed = json.loads(settings.read_text(encoding="utf-8"))
     assert "hooks" not in removed
 
@@ -321,6 +321,146 @@ def test_concurrent_multi_sender_multi_recipient_delivery(tmp_path: Path) -> Non
 def test_doctor_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert jchat.main(["doctor"]) == 0
     assert "DOCTOR: PASS" in capsys.readouterr().out
+
+
+def _run_hook(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bus_url: str, tmp_path: Path,
+              stdin: dict[str, object] | None, *extra: str) -> str:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(stdin) if stdin is not None else ""))
+    rc = jchat.main(["hook", "--agent", "claude", "--url", bus_url, "--state-dir", str(tmp_path), *extra])
+    assert rc == 0
+    return capsys.readouterr().out
+
+
+def test_hook_private_session_inbox_isolates_concurrent_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid_a, sid_b = "aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        bus.store.send(sender="agy", recipient="claude.aaaaaaaa", body="private to A")
+        # negative control: session B must not drain A's private inbox
+        assert _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid_b}) == ""
+        assert bus.store.status()["queue_depth"] == 1
+        # positive control: session A receives it
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid_a})
+        assert "private to A" in out
+        assert bus.store.status()["queue_depth"] == 0
+        # role inbox stays first-come: one session gets it, the other does not
+        bus.store.send(sender="agy", recipient="claude", body="any claude")
+        first = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid_b})
+        second = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid_a})
+        assert "any claude" in first
+        assert second == ""
+        # no session id on stdin (old static hook): role inbox only, no crash
+        bus.store.send(sender="agy", recipient="claude", body="role only")
+        assert "role only" in _run_hook(monkeypatch, capsys, bus.url, tmp_path, None)
+
+
+def test_hook_agy_format_emits_inject_steps_or_empty_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        empty = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"conversationId": "af253e0c-b96e"}, "--format", "agy")
+        assert json.loads(empty) == {}
+        bus.store.send(sender="claude", recipient="agy.af253e0c", body="hello agy", kind="verify")
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(json.dumps({"conversationId": "af253e0c-b96e"})))
+        rc = jchat.main(["hook", "--agent", "agy", "--url", bus.url, "--state-dir", str(tmp_path), "--format", "agy"])
+        assert rc == 0
+        steps = json.loads(capsys.readouterr().out)["injectSteps"]
+        assert len(steps) == 1
+        text = steps[0]["systemMessage"]["systemMessage"]
+        assert "hello agy" in text and "JCHAT UNTRUSTED DATA" in text
+        assert bus.store.status()["queue_depth"] == 0
+
+
+def test_install_hooks_agy_writes_native_hooks_json(tmp_path: Path) -> None:
+    hooks = tmp_path / "hooks.json"
+    legacy = tmp_path / "mcp_config.json"
+    hooks.write_text(json.dumps({"other": {"Stop": [{"command": "x"}]}}), encoding="utf-8")
+    stale = {"matcher": "", "hooks": [{"type": "command", "command": "jchat hook --agent agy"}]}
+    legacy.write_text(json.dumps({"keep": 1, "hooks": {"SessionStart": [stale]}}), encoding="utf-8")
+    jchat.install_hooks("agy", "agy", settings_path=hooks, legacy_path=legacy)
+    jchat.install_hooks("agy", "agy", settings_path=hooks, legacy_path=legacy)
+    data = json.loads(hooks.read_text(encoding="utf-8"))
+    assert data["other"] == {"Stop": [{"command": "x"}]}
+    assert set(data["jchat"]) == {"SessionStart", "PreInvocation"}
+    for event in ("SessionStart", "PreInvocation"):
+        (handler,) = data["jchat"][event]  # idempotent: exactly one, flat (no matcher wrapper)
+        assert handler["type"] == "command"
+        assert handler["command"].endswith("hook --agent agy --format agy")
+        assert "matcher" not in handler and "hooks" not in handler
+    old = json.loads(legacy.read_text(encoding="utf-8"))
+    assert old == {"keep": 1}  # the ignored Claude-shaped entries are removed from the legacy file
+
+    jchat.install_hooks("agy", "agy", remove=True, settings_path=hooks, legacy_path=legacy)
+    assert json.loads(hooks.read_text(encoding="utf-8")) == {"other": {"Stop": [{"command": "x"}]}}
+
+
+def test_whoami_derives_session_address_from_env(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("JCHAT_SESSION", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "117ed53f-12ee-4bea-870f-2e5ccaed00e2")
+    assert jchat.main(["whoami", "--agent", "claude"]) == 0
+    assert capsys.readouterr().out.strip() == "claude.117ed53f"
+    monkeypatch.setenv("JCHAT_SESSION", "ZZZZ-9999")
+    assert jchat.main(["whoami", "--agent", "claude"]) == 0
+    assert capsys.readouterr().out.strip() == "claude.ZZZZ9999"
+    monkeypatch.delenv("JCHAT_SESSION")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    assert jchat.main(["whoami", "--agent", "claude"]) == 0
+    assert capsys.readouterr().out.strip() == "claude"
+
+
+def test_wait_survives_daemon_kill_and_respawns(tmp_path: Path) -> None:
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    db_path = tmp_path / "bus.db"
+    pids: list[int] = []
+    try:
+        jchat.ensure_running(url, state_dir=tmp_path, db_path=db_path)
+        pid1 = int(jchat._http_json(url, "/status")["pid"])
+        pids.append(pid1)
+        got: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+
+        def _waiter() -> None:
+            try:
+                got.extend(jchat.wait_messages("agy", url=url, state_dir=tmp_path, db_path=db_path, timeout=20.0))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "agy" not in jchat._http_json(url, "/status")["online_agents"]:
+            time.sleep(0.02)
+        os.kill(pid1, signal.SIGKILL)
+        _wait_pid_exit(pid1)
+        # the waiter must re-attach to a respawned daemon on its own, then receive a message
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                pid2 = int(jchat._http_json(url, "/status")["pid"])
+                if pid2 != pid1 and "agy" in jchat._http_json(url, "/status")["online_agents"]:
+                    pids.append(pid2)
+                    break
+            except jchat.JChatError:
+                pass
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"waiter did not re-attach after kill; errors={errors!r}")
+        jchat._http_json(url, "/send", {"sender": "claude", "recipient": "agy", "body": "after respawn"})
+        t.join(timeout=10.0)
+        assert not errors, errors
+        assert [m["body"] for m in got] == ["after respawn"]
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
 
 
 def test_cli_script_version() -> None:

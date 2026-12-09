@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -42,7 +43,10 @@ AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse")
+AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
+SESSION_KEYS = ("session_id", "sessionId", "conversationId")  # hook stdin JSON: Claude, others, Antigravity
+SESSION_ENV = ("JCHAT_SESSION", "CLAUDE_CODE_SESSION_ID")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -72,6 +76,10 @@ class JChatError(Exception):
 
 class ValidationError(JChatError):
     """Input or envelope validation error."""
+
+
+class UnreachableError(JChatError):
+    """The daemon did not answer (down, restarting or killed); distinct from an HTTP error reply."""
 
 
 class DeliveryError(JChatError):
@@ -154,6 +162,36 @@ def wrap_untrusted(msg: dict[str, Any]) -> str:
         hdr += f" reply_to={msg['reply_to']}"
     hdr += "]"
     return f"{hdr}\n{msg.get('body', '')}\n[/JCHAT UNTRUSTED DATA]"
+
+
+def session_suffix(value: object) -> str:
+    """First 8 alphanumerics of a harness session id; empty when there is none."""
+    return re.sub(r"[^A-Za-z0-9]", "", value)[:8] if isinstance(value, str) else ""
+
+
+def session_address(role: str, suffix: str) -> str:
+    """Private inbox of one session of a role: `<role>.<session8>`; the bare role is the shared inbox."""
+    return f"{role}.{suffix}" if suffix and "." not in role else role
+
+
+def _read_hook_session() -> str:
+    """Session suffix from the JSON a harness writes to hook stdin; empty when absent or unreadable."""
+    stream = sys.stdin
+    try:
+        if stream is None or stream.isatty():
+            return ""
+        try:
+            ready = select.select([stream], [], [], 0.25)[0]
+        except (OSError, ValueError, TypeError):  # not selectable (in-memory stream): read it directly
+            ready = [stream]
+        if not ready:
+            return ""
+        payload = json.loads(stream.read(65536) or "{}")
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return next((session_suffix(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
 
 
 class BusStore:
@@ -596,7 +634,7 @@ def _http_json(
             raise DeliveryError(detail) from None
         raise JChatError(f"HTTP {exc.code}: {detail}") from None
     except OSError as exc:
-        raise JChatError(f"cannot reach jchat at {url}: {exc}") from None
+        raise UnreachableError(f"cannot reach jchat at {url}: {exc}") from None
 
 
 def ensure_running(
@@ -689,7 +727,15 @@ def wait_messages(
         qs = urllib.parse.urlencode(
             {"agent": agent, "timeout": f"{chunk:.2f}", "limit": str(limit), "ack": "1" if ack else "0"}
         )
-        res = _http_json(target, f"/wait?{qs}", timeout=chunk + 5.0)
+        try:
+            res = _http_json(target, f"/wait?{qs}", timeout=chunk + 5.0)
+        except UnreachableError:
+            # daemon killed or restarting: respawn it (the queue is on disk) and keep waiting
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+            target = ensure_running(url, state_dir=state_dir, db_path=db_path)
+            continue
         msgs = res.get("messages", [])
         if msgs:
             return msgs
@@ -703,7 +749,7 @@ def default_settings_path(harness: str) -> Path:
     if h == "claude":
         return home / ".claude" / "settings.json"
     if h == "agy":
-        return home / ".gemini" / "antigravity" / "mcp_config.json"
+        return home / ".gemini" / "config" / "hooks.json"
     if h == "opencode":
         return home / ".config" / "opencode" / "opencode.json"
     if h == "cursor":
@@ -728,6 +774,7 @@ def install_hooks(
     *,
     remove: bool = False,
     settings_path: str | Path | None = None,
+    legacy_path: str | Path | None = None,
 ) -> Path:
     """Install or remove single-binary jchat hook entries (never spawns an MCP server)."""
     h = harness.lower()
@@ -735,6 +782,9 @@ def install_hooks(
         raise ValidationError(f"unsupported harness {harness!r}; expected {SUPPORTED_HARNESSES}")
     validate_name(agent_id, "agent")
     target = Path(settings_path) if settings_path is not None else default_settings_path(h)
+    if h == "agy":
+        legacy = Path(legacy_path) if legacy_path is not None else Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+        return _install_agy_hooks(agent_id, remove, target, legacy)
     if remove and not target.exists():
         return target
 
@@ -781,6 +831,11 @@ def install_hooks(
         if not mcp_servers:
             data.pop("mcpServers", None)
 
+    _write_json_atomic(target, data)
+    return target
+
+
+def _write_json_atomic(target: Path, data: dict[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
     try:
@@ -791,6 +846,29 @@ def install_hooks(
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def _install_agy_hooks(agent_id: str, remove: bool, target: Path, legacy: Path) -> Path:
+    """Antigravity reads named hooks from `hooks.json` (flat handlers, `PreInvocation`), not from mcp_config.json."""
+    data: dict[str, Any] = {}
+    if target.exists():
+        raw = target.read_text(encoding="utf-8").strip()
+        if raw:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValidationError(f"existing config must be a JSON object: {target}")
+        target.with_name(f"{target.name}.bak-{int(time.time())}").write_bytes(target.read_bytes())
+    if remove:
+        data.pop("jchat", None)
+    else:
+        jchat_bin = shutil.which("jchat") or "jchat"
+        cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --format agy"
+        data["jchat"] = {ev: [{"type": "command", "command": cmd, "timeout": 10}] for ev in AGY_HOOK_EVENTS}
+    if not remove or target.exists():
+        _write_json_atomic(target, data)
+    # earlier versions wrote Claude-shaped entries into the legacy file, where Antigravity ignores them
+    if legacy.exists():
+        install_hooks("claude", agent_id, remove=True, settings_path=legacy)
     return target
 
 
@@ -941,9 +1019,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("whoami", help="print this session's private address <agent>.<session8>")
+    p.add_argument("agent_pos", nargs="?", default=None, metavar="agent")
+    p.add_argument("--agent", default=None)
+
     p = sub.add_parser("hook", help="pull and acknowledge messages cleanly at a harness turn boundary")
     p.add_argument("agent_pos", nargs="?", default=None, metavar="agent")
     p.add_argument("--agent", default=None)
+    p.add_argument("--format", default="text", choices=("text", "agy"), help="agy: Antigravity injectSteps JSON")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
@@ -1036,10 +1119,21 @@ def main(argv: list[str] | None = None) -> int:
             res = _http_json(target, "/ack", {"id": args.msg_id, "agent": _agent_arg(args)})
             print(json.dumps(res) if args.json else f"{res['id']}: {res['status']}")
             return 0
+        if args.cmd == "whoami":
+            sid = next((s for s in (session_suffix(os.environ.get(n)) for n in SESSION_ENV) if s), "")
+            print(session_address(_agent_arg(args), sid))
+            return 0
         if args.cmd == "hook":
+            role = _agent_arg(args)
+            private = session_address(role, _read_hook_session())  # own inbox first, then the shared role inbox
             target = ensure_running(args.url, state_dir=sdir)
-            msgs = _http_json(target, "/pull", {"agent": _agent_arg(args), "limit": args.limit, "ack": True}).get("messages", [])
-            if msgs:
+            msgs: list[dict[str, Any]] = []
+            for addr in dict.fromkeys((private, role)):
+                msgs += _http_json(target, "/pull", {"agent": addr, "limit": args.limit, "ack": True}).get("messages", [])
+            if args.format == "agy":
+                text = "\n".join(wrap_untrusted(m) for m in msgs)
+                print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if msgs else {}))
+            elif msgs:
                 _print_msgs(msgs, as_json=args.json, raw=False)
             elif args.json:
                 print(json.dumps({"messages": []}))
