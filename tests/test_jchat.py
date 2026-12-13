@@ -502,3 +502,211 @@ def test_cli_script_version() -> None:
         check=True,
     )
     assert f"jchat {jchat.VERSION}" in res.stdout
+
+
+def test_session_registry_list_prune_and_hook_autoregister(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with jchat.LocalBus(tmp_path / "reg.db", port=0) as bus:
+        live_pid = os.getpid()
+        dead_pid = 999999
+        monkeypatch.setattr(jchat, "_pid_alive", lambda pid: pid != dead_pid)
+
+        s1 = bus.store.register_session(
+            "claude.1111aaaa", "claude", session_id="1111aaaa-full", cwd=str(tmp_path),
+            pid=live_pid, wake_mode="resume", config_dir="/tmp/cfg-work",
+        )
+        assert s1["addr"] == "claude.1111aaaa" and s1["config_dir"] == "/tmp/cfg-work"
+        bus.store.register_session("opencode.deadbeef", "opencode", pid=dead_pid, wake_mode="resume")
+
+        listed = bus.store.list_sessions()
+        assert [s["addr"] for s in listed] == ["claude.1111aaaa"]
+        assert bus.store.get_session("opencode.deadbeef") is None
+
+        # hook auto-registers from stdin payload + CLAUDE_CONFIG_DIR
+        hook_payload = json.dumps({"session_id": "2222bbbb-9999", "cwd": str(tmp_path)})
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/cfg-alt")
+        proc = subprocess.run(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "hook", "--agent", "claude", "--url", bus.url],
+            input=hook_payload,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.returncode == 0
+        s2 = bus.store.get_session("claude.2222bbbb")
+        assert s2 is not None
+        assert s2["session_id"] == "2222bbbb-9999"
+        assert s2["wake_mode"] == "resume"
+        assert s2["config_dir"] == "/tmp/cfg-alt"
+
+        unreg = bus.store.unregister_session("claude.2222bbbb")
+        assert unreg["removed"] is True
+        assert bus.store.get_session("claude.2222bbbb") is None
+
+
+def test_ask_and_reply_roundtrip_isolated(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "ask.db", port=0) as bus:
+        errors: list[BaseException] = []
+
+        def _responder() -> None:
+            try:
+                msgs = jchat.wait_messages("opencode.1234", url=bus.url, timeout=5.0, ack=True)
+                assert len(msgs) == 1
+                msg = msgs[0]
+                assert msg["kind"] == "ask"
+                assert msg["reply_to"].startswith("agy.r")
+                rec = jchat._http_json(bus.url, f"/receipt/{msg['id']}")
+                assert rec["reply_target"] == msg["reply_to"]
+                jchat._reply_via_bus(bus.url, msg["id"], "42", sender="opencode.1234")
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_responder, daemon=True)
+        t.start()
+
+        # Wait until responder is registered online
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if "opencode.1234" in jchat._http_json(bus.url, "/status")["online_agents"]:
+                break
+            time.sleep(0.02)
+
+        reply_addr = jchat._make_reply_addr("agy")
+        sent = bus.store.send("agy", "opencode.1234", "what is the answer?", kind="ask", reply_to=reply_addr)
+        replies = jchat.wait_messages(reply_addr, url=bus.url, timeout=5.0, ack=True, limit=1)
+        t.join(timeout=2.0)
+        assert not errors, errors
+        assert len(replies) == 1
+        assert replies[0]["body"] == "42"
+        assert replies[0]["reply_to"] == sent["id"]
+        # Main `agy` inbox was untouched
+        assert bus.store.pull("agy", ack=True) == []
+
+
+def test_wake_session_adapters_cooldown_and_online_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with jchat.LocalBus(tmp_path / "wake.db", port=0) as bus:
+        bus.store.register_session("agy.1111", "agy", session_id="1111", cwd=str(tmp_path), pid=os.getpid())
+        r_agy = jchat.wake_session(bus.store, "agy.1111", {"id": "m1", "sender": "cli", "body": "hi"})
+        assert not r_agy["woken"] and r_agy["method"] == "wait_only"
+
+        # Online waiter skips spawn
+        waiter_done = threading.Event()
+
+        def _waiter() -> None:
+            jchat.wait_messages("claude.online", url=bus.url, timeout=1.0, ack=True)
+            waiter_done.set()
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if "claude.online" in bus.store.status()["online_agents"]:
+                break
+            time.sleep(0.02)
+        bus.store.register_session("claude.online", "claude", session_id="sid-on", cwd=str(tmp_path), pid=os.getpid())
+        r_on = jchat.wake_session(bus.store, "claude.online", {"id": "m2", "sender": "cli", "body": "hi"})
+        assert not r_on["woken"] and r_on["method"] == "wait_online"
+        bus.store.send("cli", "claude.online", "done")
+        waiter_done.wait(timeout=2.0)
+        t.join(timeout=2.0)
+
+        # Stub wake commands for claude (with config_dir), opencode, cursor, codex
+        stub = tmp_path / "wake_stub.py"
+        out_log = tmp_path / "wake_calls.jsonl"
+        stub.write_text(
+            "import json, os, sys\n"
+            f"with open({str(out_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'cfg': os.environ.get('CLAUDE_CONFIG_DIR')}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        for h, cfg in (("claude", "/tmp/alt-claude"), ("opencode", ""), ("cursor", ""), ("codex", "")):
+            monkeypatch.setenv(f"JCHAT_WAKE_CMD_{h.upper()}", f'"{sys.executable}" "{stub}"')
+            addr = f"{h}.abcd"
+            bus.store.register_session(addr, h, session_id=f"sid-{h}", cwd=str(tmp_path), pid=os.getpid(), config_dir=cfg)
+            res = jchat.wake_session(bus.store, addr, {"id": f"m-{h}", "sender": "cli", "body": "wake up"}, cooldown_s=5.0)
+            assert res["woken"] and res["method"] == h
+            # Immediate second wake hits cooldown
+            cd_res = jchat.wake_session(bus.store, addr, {"id": f"m-{h}-2", "sender": "cli", "body": "again"}, cooldown_s=5.0)
+            assert not cd_res["woken"] and cd_res["reason"] == "cooldown_active"
+
+        # Wait briefly for detached Popen stubs to finish writing
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if out_log.exists() and len(out_log.read_text(encoding="utf-8").splitlines()) >= 4:
+                break
+            time.sleep(0.05)
+        lines = [json.loads(ln) for ln in out_log.read_text(encoding="utf-8").splitlines()]
+        by_harness = {ln["argv"][1]: ln for ln in lines}
+        assert by_harness["claude"]["cfg"] == "/tmp/alt-claude"
+        assert set(by_harness) == {"claude", "opencode", "cursor", "codex"}
+
+
+def test_mcp_stdio_roundtrip(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "mcp.db", port=0) as bus:
+        bus.store.register_session("peer.1111", "opencode", session_id="1111", cwd=str(tmp_path), pid=os.getpid())
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "send_message", "arguments": {"recipient": "peer.1111", "body": "hello via mcp"},
+            }},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "check_inbox", "arguments": {"wait_s": 0},
+            }},
+            {"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {}},
+        ]
+        stdin_text = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        env = dict(os.environ, JCHAT_URL=bus.url)
+        proc = subprocess.run(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "mcp", "--agent", "claude", "--session-id", "sess1234abcd", "--cwd", str(tmp_path)],
+            input=stdin_text,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        replies = [json.loads(ln) for ln in proc.stdout.strip().splitlines()]
+        by_id = {r["id"]: r for r in replies}
+        assert by_id[1]["result"]["serverInfo"]["name"] == "jchat"
+        tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
+        assert {"list_agents", "send_message", "ask_agent", "reply_message", "check_inbox"} <= set(tool_names)
+        agents_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
+        assert agents_payload["self"] == "claude.sess1234"
+        assert any(s["addr"] == "peer.1111" for s in agents_payload["sessions"])
+        pulled = bus.store.pull("peer.1111", ack=True)
+        assert len(pulled) == 1 and pulled[0]["body"] == "hello via mcp" and pulled[0]["sender"] == "claude.sess1234"
+        assert by_id[5]["result"]["content"][0]["text"] == "(inbox empty)"
+
+
+def test_install_mcp_all_formats_preserves_existing(tmp_path: Path) -> None:
+    import tomllib
+
+    # JSON targets (claude, agy, cursor, opencode)
+    claude_cfg = tmp_path / "claude.json"
+    claude_cfg.write_text(json.dumps({"otherKey": 1, "mcpServers": {"keep": {"command": "x"}}}), encoding="utf-8")
+    jchat.install_mcp("claude", config_path=claude_cfg, jchat_bin="/usr/bin/jchat")
+    loaded = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert loaded["otherKey"] == 1 and "keep" in loaded["mcpServers"]
+    assert loaded["mcpServers"]["jchat"] == {"command": "/usr/bin/jchat", "args": ["mcp", "--agent", "claude"]}
+    jchat.install_mcp("claude", remove=True, config_path=claude_cfg)
+    loaded2 = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert "jchat" not in loaded2["mcpServers"] and "keep" in loaded2["mcpServers"]
+
+    oc_cfg = tmp_path / "opencode.jsonc"
+    oc_cfg.write_text('{"$schema": "https://opencode.ai/config.json"}\n', encoding="utf-8")
+    jchat.install_mcp("opencode", config_path=oc_cfg, jchat_bin="/usr/bin/jchat")
+    oc_loaded = json.loads(oc_cfg.read_text(encoding="utf-8"))
+    assert oc_loaded["mcp"]["jchat"] == {"type": "local", "command": ["/usr/bin/jchat", "mcp", "--agent", "opencode"], "enabled": True}
+
+    # Codex TOML target
+    codex_cfg = tmp_path / "config.toml"
+    codex_cfg.write_text('[mcp_servers.node_repl]\ncommand = "node"\n', encoding="utf-8")
+    jchat.install_mcp("codex", config_path=codex_cfg, jchat_bin="/usr/bin/jchat")
+    parsed_toml = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert parsed_toml["mcp_servers"]["node_repl"]["command"] == "node"
+    assert parsed_toml["mcp_servers"]["jchat"]["command"] == "/usr/bin/jchat"
+    assert parsed_toml["mcp_servers"]["jchat"]["args"] == ["mcp", "--agent", "codex"]
+    jchat.install_mcp("codex", remove=True, config_path=codex_cfg)
+    parsed_after = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert "jchat" not in parsed_after["mcp_servers"] and "node_repl" in parsed_after["mcp_servers"]

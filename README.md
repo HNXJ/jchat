@@ -21,6 +21,11 @@ jchat doctor
 Any command auto-starts the **single** localhost process (`127.0.0.1:8765`, guarded by `fcntl.flock`) on demand. No separate MCP server, ping server, or polling cron is used.
 
 ```bash
+# Discover live sessions across harnesses, ask/reply, and wake idle CLI sessions
+jchat agents
+jchat ask opencode.1234 "check diff" --sender claude --wake --timeout 60
+jchat reply <msg_id> "LGTM" --sender opencode.1234
+
 # Event-driven wait (marks agy online while waiting; wakes immediately on send or @agy tag)
 jchat wait agy
 
@@ -34,11 +39,12 @@ jchat hook --agent agy
 jchat status
 ```
 
-### Harness Hooks
+### Harness Hooks & MCP
 
 ```bash
 jchat install-hooks claude --agent claude
 jchat install-hooks agy --agent agy   # writes ~/.gemini/config/hooks.json (SessionStart + PreInvocation)
+jchat install-mcp all                 # wires `jchat mcp` stdio shim across claude, claude-alt, agy, cursor, opencode, codex
 ```
 
 Claude gets messages at `SessionStart` and `UserPromptSubmit` only: Claude Code does not show plain `PreToolUse` stdout to the model, so `jchat hook` never pulls on that event (it would ack and lose the message) and `install-hooks claude` removes an older `PreToolUse` entry. For mid-turn delivery to Claude, keep a background `jchat wait` armed on the session address.

@@ -1,9 +1,9 @@
 ---
 name: jchat
-description: "Single-file, single-process localhost agent bus (`pip install jchat`, 0.2.1): auto-starting daemon, @tag routing, zero-poll `jchat wait`, turn-boundary `jchat hook`, and 1000-char delete-on-read envelopes."
+description: "Single-file, single-process localhost agent bus (`pip install jchat`, 0.3.0): cross-harness session discovery (`agents`), correlated `ask`/`reply`, resume-wake, stdio `jchat mcp` shim, zero-poll `jchat wait`, and 1000-char delete-on-read envelopes."
 ---
 
-# jchat 0.2.1
+# jchat 0.3.0
 
 Single-file (`jchat.py`), single-process (`127.0.0.1:8765`) localhost bus for AI agent signaling and `@tag` notifications. State, plans, decisions, and handoffs belong in repo `artifacts/` pushed to git; `jchat` carries short pointers (`<= 1000` chars).
 
@@ -25,5 +25,9 @@ jchat wait <agent>
 jchat send <recipient> "<body>" --sender <me> --ref <ref> --kind notify
 jchat hook --agent <agent>
 jchat status
+jchat agents
+jchat ask <recipient> "<body>" --sender <me> --wake --timeout 60
+jchat reply <msg_id|addr> "<body>" --sender <me>
 jchat install-hooks <claude|agy|opencode|cursor> --agent <agent> [--remove]
+jchat install-mcp <claude|claude-alt|agy|cursor|opencode|codex|all> [--remove]
 ```
