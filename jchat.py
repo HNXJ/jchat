@@ -33,7 +33,7 @@ MAX_REF = 512
 DEFAULT_TTL_S = 86400
 MAX_TTL_S = 604800
 DEFAULT_LEASE_S = 30.0
-RECEIPT_TTL_S = 3600.0
+RECEIPT_TTL_S = 86400.0
 MAX_WAIT_CHUNK_S = 60.0
 DEFAULT_STALE_SESSION_S = 3600.0
 DEFAULT_MAX_PER_SIDE = 3
@@ -183,17 +183,21 @@ def extract_targets(recipient: str, body: str) -> list[str]:
 
 def wrap_untrusted(msg: dict[str, Any]) -> str:
     """Render a message explicitly framed as untrusted data, never instructions."""
+    def _clean_hdr(val: object) -> str:
+        return re.sub(r"[\r\n\[\]]", " ", str(val or "")).strip()
+
     hdr = (
-        f"[JCHAT UNTRUSTED DATA id={msg.get('id', '')} from={msg.get('sender', '')} "
-        f"to={msg.get('recipient', '')} kind={msg.get('kind', '')} "
-        f"priority={msg.get('priority', 'normal')}"
+        f"[JCHAT UNTRUSTED DATA id={_clean_hdr(msg.get('id'))} from={_clean_hdr(msg.get('sender'))} "
+        f"to={_clean_hdr(msg.get('recipient'))} kind={_clean_hdr(msg.get('kind'))} "
+        f"priority={_clean_hdr(msg.get('priority') or 'normal')}"
     )
     if msg.get("ref"):
-        hdr += f" ref={msg['ref']}"
+        hdr += f" ref={_clean_hdr(msg['ref'])}"
     if msg.get("reply_to"):
-        hdr += f" reply_to={msg['reply_to']}"
+        hdr += f" reply_to={_clean_hdr(msg['reply_to'])}"
     hdr += "]"
-    return f"{hdr}\n{msg.get('body', '')}\n[/JCHAT UNTRUSTED DATA]"
+    safe_body = str(msg.get("body", "")).replace("[/JCHAT UNTRUSTED DATA", "[ /JCHAT UNTRUSTED DATA")
+    return f"{hdr}\n{safe_body}\n[/JCHAT UNTRUSTED DATA]"
 
 
 def session_suffix(value: object) -> str:
@@ -286,7 +290,7 @@ class BusStore:
         eff_sender = sender or (prev["sender"] if prev else "")
         eff_recipient = recipient or (prev["recipient"] if prev else "")
         eff_reply_to = reply_to or (prev["reply_to"] if prev else "")
-        eff_reply_target = eff_reply_to or eff_sender
+        eff_reply_target = eff_sender
         self._conn.execute(
             """
             INSERT INTO receipts (id, status, reason, sender, recipient, reply_to, reply_target, ts)
@@ -360,6 +364,7 @@ class BusStore:
                 if offline:
                     fail_id = uuid.uuid4().hex
                     self._record_receipt(fail_id, "failed", f"agent_offline:{','.join(offline)}")
+                    self._conn.commit()
                     raise DeliveryError(f"agent_offline: {', '.join(offline)}")
 
             ids: list[str] = []
@@ -600,9 +605,12 @@ class BusStore:
                 addr = d["addr"]
                 online = self._waiters.get(addr, 0) > 0
                 alive = _pid_alive(int(d.get("pid") or 0))
-                stale = (not online) and ((not alive) or (now - float(d["last_seen_ts"])) > stale_s)
-                if stale and not include_stale:
+                dead = (not online) and (not alive)
+                stale = dead or ((not online) and (now - float(d["last_seen_ts"])) > stale_s)
+                if dead:
                     dead_addrs.append(addr)
+                    continue
+                if stale and not include_stale:
                     continue
                 d["online"] = online
                 d["alive"] = alive
@@ -680,7 +688,22 @@ class LocalBus:
                 except BrokenPipeError:
                     pass
 
+            def _check_origin_and_host(self) -> bool:
+                if self.headers.get("Origin"):
+                    self._reply(403, {"error": "forbidden_origin"})
+                    return False
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if host_hdr:
+                    hname = host_hdr.split(":", 1)[0]
+                    if hname not in LOOPBACK_HOSTS:
+                        self._reply(403, {"error": "forbidden_host"})
+                        return False
+                return True
+
             def _read_json(self) -> dict[str, Any]:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    raise ValidationError("Content-Type must be application/json")
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > 65536:
                     raise ValidationError("invalid JSON body length")
@@ -693,6 +716,8 @@ class LocalBus:
                 return data
 
             def do_GET(self) -> None:
+                if not self._check_origin_and_host():
+                    return
                 parsed = urllib.parse.urlsplit(self.path)
                 try:
                     if parsed.path == "/health":
@@ -733,6 +758,8 @@ class LocalBus:
                     self._reply(500, {"error": str(exc)})
 
             def do_POST(self) -> None:
+                if not self._check_origin_and_host():
+                    return
                 parsed = urllib.parse.urlsplit(self.path)
                 try:
                     data = self._read_json()
@@ -1195,10 +1222,15 @@ def install_mcp(
     if target.exists():
         raw = target.read_text(encoding="utf-8").strip()
         if raw and raw != "null":
-            data = json.loads(raw)
+            try:
+                data = json.loads(raw)
+            except ValueError as exc:
+                raise ValidationError(f"invalid JSON in {target}: {exc}") from None
             if not isinstance(data, dict):
                 raise ValidationError(f"existing config must be a JSON object: {target}")
-        target.with_name(f"{target.name}.bak-{int(time.time())}").write_bytes(target.read_bytes())
+        bak = target.with_name(f"{target.name}.bak-{int(time.time())}")
+        bak.write_bytes(target.read_bytes())
+        os.chmod(bak, 0o600)
 
     if h == "opencode":
         mcp_obj = data.get("mcp")
@@ -1477,8 +1509,8 @@ def run_mcp_server(
                 })
     finally:
         try:
-            bus_url = ensure_running(url, state_dir=state_dir)
-            _http_json(bus_url, "/unregister", {"addr": self_addr})
+            raw_url = (url or default_url()).rstrip("/")
+            _http_json(raw_url, "/unregister", {"addr": self_addr}, timeout=0.5)
         except Exception:
             pass
     return 0
@@ -1791,7 +1823,7 @@ def main(argv: list[str] | None = None) -> int:
                     "session_id": raw_sid,
                     "cwd": args.cwd,
                     "title": args.title,
-                    "pid": args.pid or os.getppid(),
+                    "pid": args.pid,
                     "wake_mode": "cli",
                 },
             )
@@ -1813,7 +1845,7 @@ def main(argv: list[str] | None = None) -> int:
                     "session_id": args.session_id,
                     "cwd": args.cwd,
                     "title": args.title,
-                    "pid": args.pid or os.getppid(),
+                    "pid": args.pid,
                     "wake_mode": args.wake_mode,
                     "config_dir": args.config_dir,
                 },
