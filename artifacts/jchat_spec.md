@@ -5,7 +5,7 @@ Single-file (`jchat.py`), single-process (`127.0.0.1:8765`), stdlib-only localho
 ## Design Rules
 1. **One file, one process:** `jchat.py` holds the SQLite WAL store, localhost HTTP daemon, auto-start `flock` lock, event waiter, hook runner, stdio MCP shim, and CLI.
 2. **Localhost only:** only `127.0.0.1` / `localhost` binds are permitted; wildcard binds fail validation.
-3. **Harness-independent discovery:** `POST /register`, `POST /unregister`, and `GET /sessions` (`jchat join`, `jchat leave`, `jchat listagents`) track live sessions across harnesses, pruned by PID liveness and TTL.
+3. **Harness-independent discovery:** `POST /register`, `POST /unregister`, and `GET /sessions` (`jchat join`, `jchat leave`, `jchat listagents`) track live sessions across harnesses, pruned by PID liveness (with start-time PID-reuse protection) and TTL. Set `JCHAT_DISABLED=1` to bypass `jchat hook` cleanly in isolated subprocesses.
 4. **3-message ephemeral ring buffer:** `POST /send` keeps at most the latest 3 queued messages per `(sender, recipient)` direction; older unread rows are deleted and recorded as `evicted` (`cap_3`). Durable work lives in git/GitHub referenced via `ref`.
 5. **Persistent receipts & delete-on-read:** `ack` hard-deletes rows from `messages`; `receipts` persists in SQLite (`queued`, `delivered`, `read`, `evicted`, `failed`) across daemon restarts (24 h TTL).
 6. **Untrusted-data framing:** `body <= 1000` chars, `ref <= 512` chars (no secrets). Delivered payloads are wrapped via `wrap_untrusted(msg)`.

@@ -864,3 +864,153 @@ def test_security_guards_reply_routing_and_frame_escape(tmp_path: Path) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc2:
             urllib.request.urlopen(req_ctype, timeout=2.0)
         assert exc2.value.code == 400
+
+
+def test_harness_pid_nested_wrappers_linux_and_macos_ps(monkeypatch) -> None:
+    import subprocess as sp
+
+    # 1. Linux /proc nested shells: hook -> sh (500) -> bash (400) -> claude (300)
+    monkeypatch.setattr(jchat.os, "getppid", lambda: 500)
+    proc_map = {
+        "/proc/500/stat": "500 (sh) S 400 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 111 0 0",
+        "/proc/400/stat": "400 (bash) S 300 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 222 0 0",
+        "/proc/300/stat": "300 (claude) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 333 0 0",
+    }
+    orig_read_text = jchat.Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        s = str(self)
+        if s in proc_map:
+            return proc_map[s]
+        if s.startswith("/proc/"):
+            raise OSError("no proc")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(jchat.Path, "read_text", fake_read_text)
+    assert jchat._harness_pid() == 300
+    assert jchat._proc_start_field(300) == "333"
+
+    # 2. macOS / BSD fallback (`ps -o ppid=,comm=` and `ps -o lstart=` when /proc is absent)
+    def missing_proc(self, *args, **kwargs):
+        if str(self).startswith("/proc/"):
+            raise FileNotFoundError("no /proc on macOS")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(jchat.Path, "read_text", missing_proc)
+    monkeypatch.setattr(jchat.sys, "platform", "darwin")
+    ps_ppid = {
+        "500": "400 /bin/zsh\n",
+        "400": "300 sh\n",
+        "300": "1 /Applications/Claude.app/Contents/MacOS/claude\n",
+    }
+
+    def fake_run(cmd, **kwargs):
+        pid_arg = cmd[-1]
+        if "ppid=,comm=" in cmd:
+            return sp.CompletedProcess(cmd, 0, stdout=ps_ppid.get(pid_arg, ""), stderr="")
+        if "lstart=" in cmd:
+            return sp.CompletedProcess(cmd, 0, stdout="Sat Dec 12 22:00:00 2026\n", stderr="")
+        return sp.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(jchat.subprocess, "run", fake_run)
+    assert jchat._harness_pid() == 300
+    assert jchat._proc_start_field(300) == "Sat Dec 12 22:00:00 2026"
+
+
+def test_pid_reuse_and_concurrent_session_pruning(tmp_path: Path) -> None:
+    import subprocess as sp
+
+    # Live PID with mismatched start token must be treated as dead (reused PID)
+    cur_pid = os.getpid()
+    cur_start = jchat._proc_start_field(cur_pid)
+    assert cur_start
+    assert jchat._session_alive({"pid": cur_pid, "meta": {"pid_start": cur_start}}) is True
+    assert jchat._session_alive({"pid": cur_pid, "meta": {"pid_start": "stale-boot-ticks-999999"}}) is False
+
+    # Spawn a short-lived sibling child, register both live and terminated sessions
+    child = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        child_start = jchat._proc_start_field(child.pid)
+        store = jchat.BusStore(tmp_path / "prune.db")
+        try:
+            store.register_session("claude.live1", "claude", pid=cur_pid, meta={"pid_start": cur_start})
+            store.register_session("claude.reused1", "claude", pid=cur_pid, meta={"pid_start": "wrong-start-time"})
+            store.register_session("claude.child1", "claude", pid=child.pid, meta={"pid_start": child_start})
+
+            addrs_before = {s["addr"] for s in store.list_sessions()}
+            assert addrs_before == {"claude.live1", "claude.child1"}
+
+            child.terminate()
+            child.wait(timeout=5)
+            addrs_after = {s["addr"] for s in store.list_sessions()}
+            assert addrs_after == {"claude.live1"}
+        finally:
+            store.close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def test_mcp_and_wait_register_harness_pid(tmp_path: Path) -> None:
+    import subprocess as sp
+
+    cur_pid = os.getpid()
+    cur_start = jchat._proc_start_field(cur_pid)
+    with jchat.LocalBus(tmp_path / "reg.db", port=0) as bus:
+        # 1. `jchat wait` via `sh -c` registers parent harness PID + pid_start, not wait's own PID
+        bus.store.send("peer", "claude.w1", "pong")
+        wait_cmd = f"'{sys.executable}' '{Path(jchat.__file__).resolve()}' wait claude.w1 --timeout 2 --url {bus.url} --state-dir '{tmp_path}'; true"
+        r_wait = sp.run(["/bin/sh", "-c", wait_cmd], capture_output=True, text=True, check=True)
+        assert "pong" in r_wait.stdout
+        row = bus.store._conn.execute("SELECT pid, wake_mode, meta FROM sessions WHERE addr = ?", ("claude.w1",)).fetchone()
+        assert row is not None
+        assert row["pid"] == cur_pid
+        assert row["wake_mode"] == "wait"
+        assert json.loads(row["meta"])["pid_start"] == cur_start
+
+        # 2. `jchat mcp` via `sh -c` registers parent harness PID + pid_start, not wrapper shell PID
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "join", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}},
+        ]
+        stdin_text = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        mcp_cmd = f"'{sys.executable}' '{Path(jchat.__file__).resolve()}' mcp --agent claude --session-id mcp11111; true"
+        mcp_env = dict(os.environ, JCHAT_URL=bus.url, JCHAT_STATE_DIR=str(tmp_path))
+        r_mcp = sp.run(["/bin/sh", "-c", mcp_cmd], input=stdin_text, env=mcp_env, capture_output=True, text=True, check=True)
+        resp_by_id = {json.loads(ln)["id"]: json.loads(ln) for ln in r_mcp.stdout.splitlines() if ln.strip()}
+        listed = json.loads(resp_by_id[3]["result"]["content"][0]["text"])["sessions"]
+        mcp_sess = next((s for s in listed if s["addr"] == "claude.mcp11111"), None)
+        assert mcp_sess is not None, listed
+        assert mcp_sess["pid"] == cur_pid
+        assert mcp_sess["wake_mode"] == "mcp"
+        assert json.loads(mcp_sess["meta"])["pid_start"] == cur_start
+
+
+def test_jchat_disabled_with_unavailable_bus(tmp_path: Path, monkeypatch, capsys) -> None:
+    import io
+
+    bad_dir = tmp_path / "nonexistent_state_dir"
+    monkeypatch.setenv("JCHAT_DISABLED", "1")
+    monkeypatch.setattr(jchat.sys, "stdin", io.StringIO('{"session_id":"sess-disabled","hook_event_name":"UserPromptSubmit"}'))
+
+    # Must succeed cleanly without starting a daemon or touching bad_dir when bus is unavailable
+    rc_text = jchat.main(["hook", "--agent", "claude", "--url", "http://127.0.0.1:1", "--state-dir", str(bad_dir)])
+    assert rc_text == 0
+    assert capsys.readouterr().out == ""
+    assert not bad_dir.exists()
+
+    monkeypatch.setattr(jchat.sys, "stdin", io.StringIO('{"conversation_id":"agy-disabled","hookEventName":"PreInvocation"}'))
+    rc_agy = jchat.main(["hook", "--agent", "agy", "--format", "agy", "--url", "http://127.0.0.1:1", "--state-dir", str(bad_dir)])
+    assert rc_agy == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert not bad_dir.exists()
+
+    # Also verify queued messages in an active bus are NOT pulled/acked when JCHAT_DISABLED=1
+    with jchat.LocalBus(tmp_path / "active.db", port=0) as bus:
+        bus.store.send("sender", "claude", "keep-queued")
+        monkeypatch.setattr(jchat.sys, "stdin", io.StringIO('{"session_id":"s1","hook_event_name":"UserPromptSubmit"}'))
+        assert jchat.main(["hook", "--agent", "claude", "--url", bus.url, "--state-dir", str(tmp_path)]) == 0
+        assert len(bus.store.pull("claude", ack=False)) == 1

@@ -211,6 +211,70 @@ def session_address(role: str, suffix: str) -> str:
     return f"{role}.{suffix}" if suffix and "." not in role else role
 
 
+def _proc_start_field(pid: int) -> str:
+    """Process start-time token for PID-reuse detection (Linux /proc stat field 22, macOS/BSD `ps -o lstart=`)."""
+    if pid <= 0:
+        return ""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat.rfind(")")
+        if rp != -1:
+            rest = stat[rp + 2:].split()
+            if len(rest) > 19:
+                return rest[19]
+    except OSError:
+        pass
+    if sys.platform != "win32":
+        try:
+            r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def _proc_parent_and_comm(pid: int) -> tuple[int, str] | None:
+    """Return (ppid, comm_basename) via Linux /proc or POSIX `ps`, or None if unreadable."""
+    if pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        lp, rp = stat.find("("), stat.rfind(")")
+        if lp != -1 and rp > lp:
+            comm = stat[lp + 1:rp]
+            rest = stat[rp + 2:].split()
+            ppid = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 0
+            return ppid, comm
+    except OSError:
+        pass
+    if sys.platform != "win32":
+        try:
+            r = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+            line = r.stdout.strip() if r.returncode == 0 else ""
+            if line:
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    return int(parts[0]), Path(parts[1].strip()).name
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _session_pid_start(row_dict: dict[str, Any]) -> str:
+    raw = row_dict.get("meta")
+    if isinstance(raw, dict):
+        return str(raw.get("pid_start") or "")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return str(parsed.get("pid_start") or "")
+        except ValueError:
+            pass
+    return ""
+
+
 def _pid_alive(pid: int) -> bool:
     """Return True if pid <= 0 (untracked) or the process still exists."""
     if pid <= 0:
@@ -226,25 +290,40 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _session_alive(row_dict: dict[str, Any]) -> bool:
+    """True when the session's PID exists and (if recorded) its start token still matches."""
+    pid = int(row_dict.get("pid") or 0)
+    if not _pid_alive(pid):
+        return False
+    pstart = _session_pid_start(row_dict)
+    if pid > 0 and pstart:
+        cur_start = _proc_start_field(pid)
+        if cur_start and cur_start != pstart:
+            return False
+    return True
+
+
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "busybox"})
 
 
 def _harness_pid() -> int:
     """Nearest ancestor that is not a shell. Harnesses run hooks through `sh -c`, and that shell
-    exits with the hook, so registering os.getppid() made every hook session look dead. Without
-    /proc (macOS, Windows) this returns os.getppid() unchanged."""
+    exits with the hook, so registering os.getppid() made every hook session look dead."""
     pid = os.getppid()
     for _ in range(8):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        info = _proc_parent_and_comm(pid)
+        if info is None:
             return pid
-        comm, rest = stat[stat.find("(") + 1:stat.rfind(")")], stat[stat.rfind(")") + 2:].split()
-        ppid = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 0
+        ppid, comm = info
         if comm not in _SHELLS or ppid <= 1:
             return pid
         pid = ppid
     return pid
+
+
+def _is_disabled() -> bool:
+    """True when JCHAT_DISABLED disables bus hooks cleanly (e.g., isolated delegate runs)."""
+    return os.environ.get("JCHAT_DISABLED", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _read_hook_payload() -> dict[str, Any]:
@@ -618,7 +697,7 @@ class BusStore:
                 return None
             d = dict(row)
             d["online"] = self._waiters.get(addr, 0) > 0
-            d["alive"] = _pid_alive(int(d.get("pid") or 0))
+            d["alive"] = _session_alive(d)
             return d
 
     def list_sessions(self, *, stale_s: float = DEFAULT_STALE_SESSION_S, include_stale: bool = False) -> list[dict[str, Any]]:
@@ -636,7 +715,7 @@ class BusStore:
                 d = dict(row)
                 addr = d["addr"]
                 online = self._waiters.get(addr, 0) > 0
-                alive = _pid_alive(int(d.get("pid") or 0))
+                alive = _session_alive(d)
                 dead = (not online) and (not alive)
                 stale = dead or ((not online) and (now - float(d["last_seen_ts"])) > stale_s)
                 if dead:
@@ -1435,7 +1514,8 @@ def run_mcp_server(
     self_addr = session_address(role, suffix)
     eff_cwd = cwd or os.getcwd()
     cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "")
-    parent_pid = os.getppid()
+    parent_pid = _harness_pid()
+    parent_start = _proc_start_field(parent_pid)
 
     def _register() -> str:
         bus_url = ensure_running(url, state_dir=state_dir)
@@ -1451,6 +1531,7 @@ def run_mcp_server(
                 "pid": parent_pid,
                 "wake_mode": "mcp",
                 "config_dir": cfg_dir,
+                "meta": {"pid_start": parent_start} if parent_start else {},
             },
         )
         return bus_url
@@ -1968,6 +2049,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "wait":
             addr = _agent_arg(args)
             target = ensure_running(args.url, state_dir=sdir)
+            wait_pid = _harness_pid()
+            wait_start = _proc_start_field(wait_pid)
             try:
                 _http_json(
                     target,
@@ -1976,8 +2059,9 @@ def main(argv: list[str] | None = None) -> int:
                         "addr": addr,
                         "harness": addr.split(".", 1)[0],
                         "cwd": os.getcwd(),
-                        "pid": os.getpid(),
+                        "pid": wait_pid,
                         "wake_mode": "wait",
+                        "meta": {"pid_start": wait_start} if wait_start else {},
                     },
                 )
             except JChatError:
@@ -2005,6 +2089,10 @@ def main(argv: list[str] | None = None) -> int:
             print(session_address(_agent_arg(args), sid))
             return 0
         if args.cmd == "hook":
+            if _is_disabled():
+                if args.format == "agy":
+                    print("{}")
+                return 0
             role = _agent_arg(args)
             if args.limit <= 0:
                 raise ValidationError("limit must be positive")
@@ -2015,6 +2103,8 @@ def main(argv: list[str] | None = None) -> int:
             sid = session_suffix(raw_sid)
             private = session_address(role, sid)  # own inbox first, then the shared role inbox
             target = ensure_running(args.url, state_dir=sdir)
+            hpid = _harness_pid()
+            hstart = _proc_start_field(hpid)
             try:
                 _http_json(
                     target,
@@ -2024,8 +2114,9 @@ def main(argv: list[str] | None = None) -> int:
                         "harness": role,
                         "session_id": raw_sid[:128],
                         "cwd": str(payload.get("cwd") or os.getcwd()),
-                        "pid": _harness_pid(),
+                        "pid": hpid,
                         "wake_mode": "hook",
+                        "meta": {"pid_start": hstart} if hstart else {},
                     },
                 )
             except JChatError:
