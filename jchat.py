@@ -22,10 +22,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY = 1000
@@ -493,6 +494,8 @@ class BusStore:
         ack: bool = True,
     ) -> list[dict[str, Any]]:
         validate_name(agent, "agent")
+        if limit <= 0:
+            raise ValidationError("limit must be positive")
         if len(extra_agents) > 8:
             raise ValidationError("too many extra_agents (max 8)")
         for extra in extra_agents:
@@ -1003,6 +1006,26 @@ def ensure_running(
     raise JChatError(f"failed to start jchat daemon at {target}; inspect {sdir / f'jchat-{port}.log'}")
 
 
+def pull_inboxes(target: str, addrs: Sequence[str], limit: int) -> list[dict[str, Any]]:
+    """Pull and ack up to `limit` messages in total, in `addrs` order (own inbox before role inbox).
+    If a later pull fails after an earlier one acked messages, return those instead of losing them."""
+    if limit <= 0:
+        raise ValidationError("limit must be positive")
+    for addr in addrs:
+        validate_name(addr, "agent")
+    msgs: list[dict[str, Any]] = []
+    for addr in dict.fromkeys(addrs):
+        if len(msgs) >= limit:
+            break
+        try:
+            msgs += _http_json(target, "/pull", {"agent": addr, "limit": limit - len(msgs), "ack": True}).get("messages", [])
+        except JChatError:
+            if not msgs:
+                raise
+            break
+    return msgs
+
+
 def wait_messages(
     agent: str,
     *,
@@ -1364,7 +1387,7 @@ _MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "wait_s": {"type": "number", "default": 0.0},
-                "limit": {"type": "integer", "default": 20},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "description": "most messages returned, own and role inbox together"},
             },
         },
     },
@@ -1477,14 +1500,14 @@ def run_mcp_server(
             return _tool_result(json.dumps(rec, indent=2))
         if name == "check_inbox":
             wait_s = min(30.0, max(0.0, float(args.get("wait_s") or 0.0)))
-            limit = int(args.get("limit") or 20)
-            msgs: list[dict[str, Any]] = []
+            limit = 20 if args.get("limit") is None else int(args["limit"])
+            if limit <= 0:
+                raise ValidationError("limit must be positive")
             if wait_s > 0:
                 also = (role,) if role != self_addr else ()
                 msgs = wait_messages(self_addr, also=also, url=bus_url, state_dir=state_dir, timeout=wait_s, ack=True, limit=limit)
             else:
-                for addr in dict.fromkeys((self_addr, role)):
-                    msgs += _http_json(bus_url, "/pull", {"agent": addr, "limit": limit, "ack": True}).get("messages", [])
+                msgs = pull_inboxes(bus_url, (self_addr, role), limit)
             if not msgs:
                 return _tool_result("(inbox empty)")
             return _tool_result("\n".join(wrap_untrusted(m) for m in msgs))
@@ -1983,6 +2006,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "hook":
             role = _agent_arg(args)
+            if args.limit <= 0:
+                raise ValidationError("limit must be positive")
             payload = _read_hook_payload()
             if args.format == "text" and (payload.get("hook_event_name") or payload.get("hookEventName")) == "PreToolUse":
                 return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
@@ -2005,9 +2030,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except JChatError:
                 pass
-            msgs: list[dict[str, Any]] = []
-            for addr in dict.fromkeys((private, role)):
-                msgs += _http_json(target, "/pull", {"agent": addr, "limit": args.limit, "ack": True}).get("messages", [])
+            msgs = pull_inboxes(target, (private, role), args.limit)
             if args.format == "agy":
                 text = "\n".join(wrap_untrusted(m) for m in msgs)
                 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if msgs else {}))

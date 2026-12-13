@@ -1,4 +1,4 @@
-"""Tests for single-file, single-process localhost jchat 0.2.1."""
+"""Tests for single-file, single-process localhost jchat."""
 
 from __future__ import annotations
 
@@ -632,6 +632,99 @@ def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
         assert len(pulled) == 1 and pulled[0]["body"] == "hello via mcp" and pulled[0]["sender"] == "claude.sess1234"
         assert bus.store.receipt(msg_id)["status"] == "read"
         assert by_id[6]["result"]["content"][0]["text"] == "(inbox empty)"
+
+
+def _fill_own_and_role(store: jchat.BusStore) -> None:
+    for i in range(3):
+        store.send("peer.1", "claude.limit123", f"own {i}")
+        store.send("peer.1", "claude", f"role {i}")
+
+
+def _left(store: jchat.BusStore) -> tuple[int, int]:
+    return len(store.pull("claude.limit123", ack=True)), len(store.pull("claude", ack=True))
+
+
+def _check_inbox_reply(bus_url: str, tmp_path: Path, arguments: dict) -> str:
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "check_inbox", "arguments": arguments}},
+        {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}},
+    ]
+    proc = subprocess.run(
+        [sys.executable, str(Path(jchat.__file__).resolve()), "mcp", "--agent", "claude", "--session-id", "limit123", "--cwd", str(tmp_path)],
+        input="\n".join(json.dumps(r) for r in reqs) + "\n",
+        env=dict(os.environ, JCHAT_URL=bus_url),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    replies = {r["id"]: r for r in (json.loads(ln) for ln in proc.stdout.strip().splitlines())}
+    return json.dumps(replies[2])
+
+
+@pytest.mark.parametrize("wait_s,limit,left", [
+    (0.0, 4, (0, 2)), (1.0, 4, (0, 2)), (0.0, 2, (1, 3)), (1.0, 2, (1, 3))])
+def test_check_inbox_limit_caps_total_own_inbox_first(tmp_path: Path, wait_s: float, limit: int, left: tuple) -> None:
+    """`limit` bounds the whole reply, with or without a wait; own inbox drains first, the rest stays queued."""
+    with jchat.LocalBus(tmp_path / "mcp_limit.db", port=0) as bus:
+        _fill_own_and_role(bus.store)
+        text = _check_inbox_reply(bus.url, tmp_path, {"wait_s": wait_s, "limit": limit})
+        assert sum(text.count(f"{kind} {i}") for kind in ("own", "role") for i in range(3)) == limit
+        assert _left(bus.store) == left
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_check_inbox_rejects_non_positive_limit_without_acking(tmp_path: Path, limit: int) -> None:
+    with jchat.LocalBus(tmp_path / "mcp_limit0.db", port=0) as bus:
+        _fill_own_and_role(bus.store)
+        assert "limit must be positive" in _check_inbox_reply(bus.url, tmp_path, {"limit": limit})
+        assert _left(bus.store) == (3, 3)
+
+
+def test_wait_for_rejects_non_positive_limit(tmp_path: Path) -> None:
+    store = jchat.BusStore(tmp_path / "wf.db")
+    try:
+        with pytest.raises(jchat.ValidationError):
+            store.wait_for("claude", timeout=0.1, limit=0)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("limit,left,rc", [(4, (0, 2), 0), (2, (1, 3), 0), (0, (3, 3), 1)])
+def test_hook_limit_caps_total_own_inbox_first(tmp_path: Path, limit: int, left: tuple, rc: int) -> None:
+    with jchat.LocalBus(tmp_path / "hook_limit.db", port=0) as bus:
+        _fill_own_and_role(bus.store)
+        proc = subprocess.run(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "hook", "--agent", "claude", "--limit", str(limit), "--url", bus.url],
+            input=json.dumps({"session_id": "limit123-x", "cwd": str(tmp_path)}),
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == rc
+        assert (bus.store.get_session("claude.limit123") is None) == bool(rc)  # bad --limit: no side effects
+        assert sum(proc.stdout.count(f"{kind} {i}") for kind in ("own", "role") for i in range(3)) == (limit if rc == 0 else 0)
+        assert _left(bus.store) == left
+
+
+def test_pull_inboxes_keeps_acked_messages_when_a_later_pull_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with jchat.LocalBus(tmp_path / "partial.db", port=0) as bus:
+        _fill_own_and_role(bus.store)
+        real = jchat._http_json
+
+        def flaky(target, path, payload=None, **kw):
+            if path == "/pull" and payload and payload.get("agent") == "claude":
+                raise jchat.UnreachableError("daemon gone")
+            return real(target, path, payload, **kw)
+
+        monkeypatch.setattr(jchat, "_http_json", flaky)
+        msgs = jchat.pull_inboxes(bus.url, ("claude.limit123", "claude"), 20)
+        assert [m["body"] for m in msgs] == ["own 0", "own 1", "own 2"]
+        monkeypatch.setattr(jchat, "_http_json", real)
+        assert _left(bus.store) == (0, 3)
+        monkeypatch.setattr(jchat, "_http_json", lambda *a, **k: (_ for _ in ()).throw(jchat.UnreachableError("down")))
+        with pytest.raises(jchat.UnreachableError):
+            jchat.pull_inboxes(bus.url, ("claude.limit123", "claude"), 20)
 
 
 def test_check_inbox_wait_receives_role_inbox(tmp_path: Path) -> None:

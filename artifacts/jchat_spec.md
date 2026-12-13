@@ -1,4 +1,4 @@
-# jchat 0.3.0 Specification
+# jchat 0.3.1 Specification
 
 Single-file (`jchat.py`), single-process (`127.0.0.1:8765`), stdlib-only localhost bus for cross-harness session discovery, async signaling, persistent delivery/read receipts, and stdio MCP bridging (`jchat mcp`).
 
@@ -7,15 +7,15 @@ Single-file (`jchat.py`), single-process (`127.0.0.1:8765`), stdlib-only localho
 2. **Localhost only:** only `127.0.0.1` / `localhost` binds are permitted; wildcard binds fail validation.
 3. **Harness-independent discovery:** `POST /register`, `POST /unregister`, and `GET /sessions` (`jchat join`, `jchat leave`, `jchat listagents`) track live sessions across harnesses, pruned by PID liveness and TTL.
 4. **3-message ephemeral ring buffer:** `POST /send` keeps at most the latest 3 queued messages per `(sender, recipient)` direction; older unread rows are deleted and recorded as `evicted` (`cap_3`). Durable work lives in git/GitHub referenced via `ref`.
-5. **Persistent receipts & delete-on-read:** `ack` hard-deletes rows from `messages`; `receipts` persists in SQLite (`queued`, `delivered`, `read`, `evicted`, `failed`) across daemon restarts (1 h TTL).
+5. **Persistent receipts & delete-on-read:** `ack` hard-deletes rows from `messages`; `receipts` persists in SQLite (`queued`, `delivered`, `read`, `evicted`, `failed`) across daemon restarts (24 h TTL).
 6. **Untrusted-data framing:** `body <= 1000` chars, `ref <= 512` chars (no secrets). Delivered payloads are wrapped via `wrap_untrusted(msg)`.
 
 ## HTTP Endpoints (`127.0.0.1`)
-- `GET /health` -> `{"ok": true, "version": "0.3.0", "node": "localhost", "pid": int}`
-- `GET /status` -> `{"node": "localhost", "version": "0.3.0", "pid": int, "queue_depth": int, "online_agents": [...], "agents": [...], "sessions": [...]}`
+- `GET /health` -> `{"ok": true, "version": "0.3.1", "node": "localhost", "pid": int}`
+- `GET /status` -> `{"node": "localhost", "version": "0.3.1", "pid": int, "queue_depth": int, "online_agents": [...], "agents": [...], "sessions": [...]}`
 - `GET /sessions` -> `{"sessions": [...]}`
 - `POST /register` / `POST /unregister` -> register or remove a cross-harness session
-- `GET /wait?agent=<name>&timeout=<sec>&limit=<int>&ack=<0|1>` -> `{"messages": [...]}`
+- `GET /wait?agent=<name>&also=<name,...>&timeout=<sec>&limit=<int>&ack=<0|1>` -> `{"messages": [...]}` (`limit` caps the total across `agent` and `also`, `agent` first)
 - `POST /send` `{sender, recipient, body, kind?, ref?, priority?, ttl_s?, dedup_key?, reply_to?, require_online?}` -> `{"id": str, "ids": [...], "delivered_to": [...], "evicted": [...], "status": "queued", "reason": ""}`
 - `POST /pull` `{agent, limit?, priority?, lease_s?, ack?}` -> `{"messages": [...]}`
 - `POST /ack` `{id, agent}` -> `{"id": str, "status": "read", "deleted": bool}`
