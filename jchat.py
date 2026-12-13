@@ -257,23 +257,15 @@ class BusStore:
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
         self._lock = threading.RLock()
-        self._conds: dict[str, threading.Condition] = {}
+        self._notify_cond = threading.Condition(self._lock)
         self._waiters: dict[str, int] = {}
         self._closing = False
 
     def close(self) -> None:
         with self._lock:
             self._closing = True
-            for cond in self._conds.values():
-                cond.notify_all()
+            self._notify_cond.notify_all()
             self._conn.close()
-
-    def _cond_for(self, agent: str) -> threading.Condition:
-        cond = self._conds.get(agent)
-        if cond is None:
-            cond = threading.Condition(self._lock)
-            self._conds[agent] = cond
-        return cond
 
     def _record_receipt(
         self,
@@ -407,8 +399,7 @@ class BusStore:
                             self._record_receipt(oid, "evicted", f"cap_{self.max_per_side}")
                             evicted.append(oid)
             self._conn.commit()
-            for target in targets:
-                self._cond_for(target).notify_all()
+            self._notify_cond.notify_all()
             return {
                 "id": ids[0],
                 "ids": ids,
@@ -472,30 +463,47 @@ class BusStore:
             return self._pull_unlocked(agent, limit, priority, lease_s, ack)
 
     def wait_for(
-        self, agent: str, *, timeout: float = MAX_WAIT_CHUNK_S, limit: int = 20, ack: bool = True
+        self,
+        agent: str,
+        *,
+        extra_agents: Sequence[str] = (),
+        timeout: float = MAX_WAIT_CHUNK_S,
+        limit: int = 20,
+        ack: bool = True,
     ) -> list[dict[str, Any]]:
         validate_name(agent, "agent")
+        if len(extra_agents) > 8:
+            raise ValidationError("too many extra_agents (max 8)")
+        for extra in extra_agents:
+            validate_name(extra, "agent")
+        targets = tuple(dict.fromkeys([agent, *extra_agents]))
         timeout = max(0.05, min(float(timeout), 60.0))
         deadline = time.monotonic() + timeout
         with self._lock:
-            cond = self._cond_for(agent)
-            self._waiters[agent] = self._waiters.get(agent, 0) + 1
+            for t in targets:
+                self._waiters[t] = self._waiters.get(t, 0) + 1
             try:
                 while not self._closing:
-                    msgs = self._pull_unlocked(agent, limit, None, DEFAULT_LEASE_S, ack)
+                    msgs: list[dict[str, Any]] = []
+                    for t in targets:
+                        rem_limit = limit - len(msgs)
+                        if rem_limit <= 0:
+                            break
+                        msgs.extend(self._pull_unlocked(t, rem_limit, None, DEFAULT_LEASE_S, ack))
                     if msgs:
                         return msgs
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return []
-                    cond.wait(timeout=remaining)
+                    self._notify_cond.wait(timeout=remaining)
                 return []
             finally:
-                rem = self._waiters.get(agent, 1) - 1
-                if rem <= 0:
-                    self._waiters.pop(agent, None)
-                else:
-                    self._waiters[agent] = rem
+                for t in targets:
+                    rem = self._waiters.get(t, 1) - 1
+                    if rem <= 0:
+                        self._waiters.pop(t, None)
+                    else:
+                        self._waiters[t] = rem
 
     def ack(self, msg_id: str, agent: str) -> dict[str, Any]:
         if not msg_id:
@@ -741,7 +749,9 @@ class LocalBus:
                         except (ValueError, TypeError):
                             raise ValidationError("invalid numeric wait parameter") from None
                         ack = (qs.get("ack") or ["1"])[0] != "0"
-                        msgs = store.wait_for(agent, timeout=timeout, limit=limit, ack=ack)
+                        also_raw = (qs.get("also") or [""])[0]
+                        also = tuple(part.strip() for part in also_raw.split(",") if part.strip())
+                        msgs = store.wait_for(agent, extra_agents=also, timeout=timeout, limit=limit, ack=ack)
                         self._reply(200, {"messages": msgs})
                     elif parsed.path.startswith("/receipt/"):
                         msg_id = urllib.parse.unquote(parsed.path[len("/receipt/"):])
@@ -975,6 +985,7 @@ def ensure_running(
 def wait_messages(
     agent: str,
     *,
+    also: Sequence[str] = (),
     url: str | None = None,
     state_dir: Path | None = None,
     db_path: Path | None = None,
@@ -984,13 +995,21 @@ def wait_messages(
 ) -> list[dict[str, Any]]:
     """Wait synchronously for inbox or @tag messages without client-side polling."""
     validate_name(agent, "agent")
+    for extra in also:
+        validate_name(extra, "agent")
     target = ensure_running(url, state_dir=state_dir, db_path=db_path)
     deadline = None if timeout <= 0 else (time.monotonic() + float(timeout))
     while True:
         chunk = MAX_WAIT_CHUNK_S if deadline is None else min(MAX_WAIT_CHUNK_S, max(0.05, deadline - time.monotonic()))
-        qs = urllib.parse.urlencode(
-            {"agent": agent, "timeout": f"{chunk:.2f}", "limit": str(limit), "ack": "1" if ack else "0"}
-        )
+        params: dict[str, str] = {
+            "agent": agent,
+            "timeout": f"{chunk:.2f}",
+            "limit": str(limit),
+            "ack": "1" if ack else "0",
+        }
+        if also:
+            params["also"] = ",".join(also)
+        qs = urllib.parse.urlencode(params)
         try:
             res = _http_json(target, f"/wait?{qs}", timeout=chunk + 5.0)
         except UnreachableError:
@@ -1440,7 +1459,8 @@ def run_mcp_server(
             limit = int(args.get("limit") or 20)
             msgs: list[dict[str, Any]] = []
             if wait_s > 0:
-                msgs = wait_messages(self_addr, url=bus_url, state_dir=state_dir, timeout=wait_s, ack=True, limit=limit)
+                also = (role,) if role != self_addr else ()
+                msgs = wait_messages(self_addr, also=also, url=bus_url, state_dir=state_dir, timeout=wait_s, ack=True, limit=limit)
             else:
                 for addr in dict.fromkeys((self_addr, role)):
                     msgs += _http_json(bus_url, "/pull", {"agent": addr, "limit": limit, "ack": True}).get("messages", [])

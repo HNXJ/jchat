@@ -622,6 +622,67 @@ def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
         assert by_id[6]["result"]["content"][0]["text"] == "(inbox empty)"
 
 
+def test_check_inbox_wait_receives_role_inbox(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "mcp_wait.db", port=0) as bus:
+        def _send_to_role() -> None:
+            time.sleep(0.1)
+            jchat._http_json(
+                bus.url,
+                "/send",
+                {"sender": "opencode.peer", "recipient": "claude", "body": "role ping while waiting"},
+            )
+
+        t = threading.Thread(target=_send_to_role, daemon=True)
+        t.start()
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "check_inbox", "arguments": {"wait_s": 2.0},
+            }},
+            {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}},
+        ]
+        stdin_text = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        env = dict(os.environ, JCHAT_URL=bus.url)
+        proc = subprocess.run(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "mcp", "--agent", "claude", "--session-id", "waitrole12", "--cwd", str(tmp_path)],
+            input=stdin_text,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        t.join(timeout=2.0)
+        replies = {r["id"]: r for r in (json.loads(ln) for ln in proc.stdout.strip().splitlines())}
+        text = replies[2]["result"]["content"][0]["text"]
+        assert "role ping while waiting" in text
+
+
+def test_wait_for_extra_agents_wakes_and_cleans_waiters(tmp_path: Path) -> None:
+    store = jchat.BusStore(tmp_path / "wait_extra.db")
+    try:
+        got: list[dict[str, object]] = []
+
+        def _waiter() -> None:
+            got.extend(store.wait_for("claude.abc1", extra_agents=("claude",), timeout=3.0, ack=True))
+
+        wt = threading.Thread(target=_waiter, daemon=True)
+        wt.start()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and "claude" not in store._waiters:
+            time.sleep(0.01)
+        assert "claude.abc1" in store._waiters and "claude" in store._waiters
+        t0 = time.monotonic()
+        store.send("opencode.peer", "claude", "wake via role")
+        wt.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not wt.is_alive() and elapsed < 1.5
+        assert len(got) == 1 and got[0]["body"] == "wake via role"
+        assert store._waiters == {}
+    finally:
+        store.close()
+
+
 def test_install_mcp_all_formats_preserves_existing(tmp_path: Path) -> None:
     import tomllib
 
