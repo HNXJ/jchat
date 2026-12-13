@@ -225,6 +225,27 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "busybox"})
+
+
+def _harness_pid() -> int:
+    """Nearest ancestor that is not a shell. Harnesses run hooks through `sh -c`, and that shell
+    exits with the hook, so registering os.getppid() made every hook session look dead. Without
+    /proc (macOS, Windows) this returns os.getppid() unchanged."""
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return pid
+        comm, rest = stat[stat.find("(") + 1:stat.rfind(")")], stat[stat.rfind(")") + 2:].split()
+        ppid = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 0
+        if comm not in _SHELLS or ppid <= 1:
+            return pid
+        pid = ppid
+    return pid
+
+
 def _read_hook_payload() -> dict[str, Any]:
     """The JSON a harness writes to hook stdin; empty when absent or unreadable."""
     stream = sys.stdin
@@ -1978,7 +1999,7 @@ def main(argv: list[str] | None = None) -> int:
                         "harness": role,
                         "session_id": raw_sid[:128],
                         "cwd": str(payload.get("cwd") or os.getcwd()),
-                        "pid": os.getppid(),
+                        "pid": _harness_pid(),
                         "wake_mode": "hook",
                     },
                 )

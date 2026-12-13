@@ -576,6 +576,18 @@ def test_join_listagents_leave_and_hook_autoregister(tmp_path: Path, monkeypatch
         assert bus.store.get_session("opencode.1111") is None
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_hook_via_shell_registers_harness_pid_not_shell(tmp_path: Path) -> None:
+    """Harnesses run hooks through `sh -c`; the shell exits with the hook, so its pid must not be registered."""
+    with jchat.LocalBus(tmp_path / "hookpid.db", port=0) as bus:
+        hook = f"'{sys.executable}' '{Path(jchat.__file__).resolve()}' hook --agent claude --url {bus.url}; true"
+        payload = json.dumps({"session_id": "3333cccc-1", "cwd": str(tmp_path)})
+        subprocess.run(["/bin/sh", "-c", hook], input=payload, capture_output=True, text=True, check=True)
+        s = bus.store.get_session("claude.3333cccc")
+        assert s is not None and s["pid"] == os.getpid()
+        assert "claude.3333cccc" in [x["addr"] for x in bus.store.list_sessions()]
+
+
 def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
     with jchat.LocalBus(tmp_path / "mcp.db", port=0) as bus:
         bus.store.register_session("peer.1111", "opencode", session_id="1111", cwd=str(tmp_path), pid=os.getpid())
