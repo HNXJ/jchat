@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY = 1000
@@ -431,6 +431,7 @@ class BusStore:
         dedup_key: str = "",
         reply_to: str = "",
         require_online: bool = False,
+        require_alive: bool = False,
     ) -> dict[str, Any]:
         validate_name(sender, "sender")
         if kind not in KINDS:
@@ -459,6 +460,18 @@ class BusStore:
                     self._record_receipt(fail_id, "failed", f"agent_offline:{','.join(offline)}")
                     self._conn.commit()
                     raise DeliveryError(f"agent_offline: {', '.join(offline)}")
+            if require_alive:
+                sessions = self.list_sessions()
+                live_targets = set(self._waiters)
+                for sess in sessions:
+                    live_targets.add(str(sess["addr"]))
+                    live_targets.add(str(sess["harness"]))
+                not_alive = [t for t in required if t not in live_targets]
+                if not_alive:
+                    fail_id = uuid.uuid4().hex
+                    self._record_receipt(fail_id, "failed", f"agent_not_alive:{','.join(not_alive)}")
+                    self._conn.commit()
+                    raise DeliveryError(f"agent_not_alive: {', '.join(not_alive)}")
 
             ids: list[str] = []
             evicted: list[str] = []
@@ -755,14 +768,16 @@ class BusStore:
                 }
                 for name in all_names
             ]
+            sessions = self.list_sessions()
             return {
                 "node": "localhost",
                 "version": VERSION,
                 "pid": os.getpid(),
                 "queue_depth": int(depth),
                 "online_agents": online,
+                "alive_sessions": [str(s["addr"]) for s in sessions],
                 "agents": agents,
-                "sessions": self.list_sessions(),
+                "sessions": sessions,
             }
 
 
@@ -893,6 +908,7 @@ class LocalBus:
                             dedup_key=str(data.get("dedup_key") or ""),
                             reply_to=str(data.get("reply_to") or ""),
                             require_online=bool(data.get("require_online", False)),
+                            require_alive=bool(data.get("require_alive", False)),
                         )
                         self._reply(200, res)
                     elif parsed.path == "/pull":
@@ -1030,6 +1046,11 @@ def ensure_running(
     try:
         info = _http_json(target, "/health", timeout=0.4)
         if info.get("ok"):
+            daemon_ver = str(info.get("version") or "")
+            if daemon_ver and daemon_ver != VERSION:
+                sys.stderr.write(
+                    f"jchat: warning: daemon version {daemon_ver} != cli version {VERSION} (run 'jchat restart')\n"
+                )
             return target
     except JChatError:
         pass
@@ -1083,6 +1104,38 @@ def ensure_running(
             except JChatError:
                 time.sleep(0.025)
     raise JChatError(f"failed to start jchat daemon at {target}; inspect {sdir / f'jchat-{port}.log'}")
+
+
+def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Gracefully stop a running localhost jchat daemon via SIGTERM, preserving SQLite state."""
+    raw = (url or default_url()).rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    host = validate_loopback_host(parsed.hostname or DEFAULT_HOST)
+    port = int(parsed.port or DEFAULT_PORT)
+    target = f"http://{host}:{port}"
+
+    try:
+        info = _http_json(target, "/health", timeout=0.4)
+    except JChatError:
+        return {"stopped": False, "reason": "not_running"}
+
+    pid = int(info.get("pid") or 0)
+    version = str(info.get("version") or "")
+    if pid <= 0:
+        raise JChatError("daemon reported invalid pid")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return {"stopped": True, "pid": pid, "version": version}
+
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        try:
+            _http_json(target, "/health", timeout=0.25)
+        except JChatError:
+            return {"stopped": True, "pid": pid, "version": version}
+        time.sleep(0.05)
+    raise JChatError(f"daemon pid {pid} did not stop within {timeout}s")
 
 
 def pull_inboxes(target: str, addrs: Sequence[str], limit: int) -> list[dict[str, Any]]:
@@ -1443,6 +1496,8 @@ _MCP_TOOLS: list[dict[str, Any]] = [
                 "body": {"type": "string"},
                 "kind": {"type": "string", "enum": list(KINDS), "default": "notify"},
                 "ref": {"type": "string", "default": ""},
+                "priority": {"type": "string", "enum": list(PRIORITIES), "default": "normal"},
+                "dedup_key": {"type": "string", "default": ""},
                 "reply_to": {"type": "string", "default": ""},
             },
             "required": ["recipient", "body"],
@@ -1519,6 +1574,8 @@ def run_mcp_server(
 
     def _register() -> str:
         bus_url = ensure_running(url, state_dir=state_dir)
+        if _is_disabled():
+            return bus_url
         _http_json(
             bus_url,
             "/register",
@@ -1569,6 +1626,8 @@ def run_mcp_server(
                     "body": body,
                     "kind": str(args.get("kind") or "notify"),
                     "ref": str(args.get("ref") or ""),
+                    "priority": str(args.get("priority") or "normal"),
+                    "dedup_key": str(args.get("dedup_key") or ""),
                     "reply_to": str(args.get("reply_to") or ""),
                 },
             )
@@ -1751,12 +1810,13 @@ def _print_sessions(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
     if not sessions:
         print("(no active registered sessions)")
         return
-    print(f"{'ADDR':<22} {'HARNESS':<11} {'ONLINE':<7} {'WAKE':<7} {'QUEUED':<7} CWD")
+    print(f"{'ADDR':<22} {'HARNESS':<11} {'ALIVE':<6} {'WAIT':<5} {'MODE':<6} {'QUEUED':<7} CWD")
     for s in sessions:
-        online = "yes" if s.get("online") else "no"
+        alive = "yes" if s.get("alive") else "no"
+        waiting = "yes" if s.get("online") else "no"
         print(
             f"{str(s.get('addr', '')):<22} {str(s.get('harness', '')):<11} "
-            f"{online:<7} {str(s.get('wake_mode', '')):<7} {int(s.get('queued') or 0):<7} "
+            f"{alive:<6} {waiting:<5} {str(s.get('wake_mode', '')):<6} {int(s.get('queued') or 0):<7} "
             f"{s.get('cwd') or '-'}"
         )
 
@@ -1790,6 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dedup-key", default="")
     p.add_argument("--reply-to", default="")
     p.add_argument("--require-online", action="store_true")
+    p.add_argument("--require-alive", action="store_true")
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
@@ -1809,7 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--session-id", default="")
     p.add_argument("--cwd", default=os.getcwd())
     p.add_argument("--title", default="")
-    p.add_argument("--pid", type=int, default=0)
+    p.add_argument("--pid", type=int, default=None)
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
@@ -1853,6 +1914,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("pull", help="pull queued messages immediately")
     p.add_argument("agent_pos", nargs="?", default=None, metavar="agent")
     p.add_argument("--agent", default=None)
+    p.add_argument("--also", action="append", default=[], help="extra inbox addresses (repeatable or comma-separated)")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--priority", default=None, choices=PRIORITIES)
     p.add_argument("--lease-s", type=float, default=DEFAULT_LEASE_S)
@@ -1887,6 +1949,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--no-start", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("stop", help="gracefully stop the running localhost daemon")
+    p.add_argument("--url", default=None)
+    p.add_argument("--state-dir", default=None)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("restart", help="gracefully restart the localhost daemon")
+    p.add_argument("--url", default=None)
+    p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("receipt", help="fetch a body-less delivery receipt")
@@ -1958,6 +2030,8 @@ def main(argv: list[str] | None = None) -> int:
             raw_sid = args.session_id or next((os.environ.get(n, "") for n in SESSION_ENV if os.environ.get(n)), "")
             suffix = session_suffix(raw_sid) or uuid.uuid4().hex[:8]
             addr = args.addr or session_address(role, suffix)
+            join_pid = _harness_pid() if args.pid is None else int(args.pid)
+            join_start = _proc_start_field(join_pid) if join_pid > 0 else ""
             target = ensure_running(args.url, state_dir=sdir)
             res = _http_json(
                 target,
@@ -1968,8 +2042,9 @@ def main(argv: list[str] | None = None) -> int:
                     "session_id": raw_sid,
                     "cwd": args.cwd,
                     "title": args.title,
-                    "pid": args.pid,
+                    "pid": join_pid,
                     "wake_mode": "cli",
+                    "meta": {"pid_start": join_start} if join_start else {},
                 },
             )
             print(json.dumps(res) if args.json else res["addr"])
@@ -1981,6 +2056,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "register":
             target = ensure_running(args.url, state_dir=sdir)
+            reg_start = _proc_start_field(args.pid) if args.pid > 0 else ""
             res = _http_json(
                 target,
                 "/register",
@@ -1993,6 +2069,7 @@ def main(argv: list[str] | None = None) -> int:
                     "pid": args.pid,
                     "wake_mode": args.wake_mode,
                     "config_dir": args.config_dir,
+                    "meta": {"pid_start": reg_start} if reg_start else {},
                 },
             )
             print(json.dumps(res) if args.json else f"registered {res['addr']} ({res['harness']})")
@@ -2012,7 +2089,27 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 target = ensure_running(args.url, state_dir=sdir)
             st = _http_json(target, "/status")
-            print(json.dumps(st) if args.json else f"pid={st['pid']} queue_depth={st['queue_depth']} online={st['online_agents']}")
+            print(
+                json.dumps(st)
+                if args.json
+                else f"version={st['version']} pid={st['pid']} queue_depth={st['queue_depth']} sessions={len(st['sessions'])} waiting={st['online_agents']}"
+            )
+            return 0
+        if args.cmd == "stop":
+            res = stop_daemon(args.url)
+            if args.json:
+                print(json.dumps(res))
+            elif res.get("stopped"):
+                print(f"stopped pid={res['pid']} version={res.get('version', '')}".strip())
+            else:
+                print("not running")
+            return 0
+        if args.cmd == "restart":
+            stopped = stop_daemon(args.url)
+            target = ensure_running(args.url, state_dir=sdir)
+            info = _http_json(target, "/health", timeout=0.4)
+            res = {"stopped": stopped, "pid": info.get("pid"), "version": info.get("version")}
+            print(json.dumps(res) if args.json else f"restarted pid={res['pid']} version={res['version']}")
             return 0
         if args.cmd == "receipt":
             target = ensure_running(args.url, state_dir=sdir)
@@ -2036,6 +2133,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dedup_key": args.dedup_key,
                     "reply_to": args.reply_to,
                     "require_online": args.require_online,
+                    "require_alive": args.require_alive,
                 },
             )
             print(json.dumps(res) if args.json else f"{res['id']} -> {','.join(res['delivered_to'])} ({res['status']})")
@@ -2072,11 +2170,29 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "pull":
             target = ensure_running(args.url, state_dir=sdir)
-            msgs = _http_json(
-                target,
-                "/pull",
-                {"agent": _agent_arg(args), "limit": args.limit, "priority": args.priority, "lease_s": args.lease_s, "ack": args.ack},
-            ).get("messages", [])
+            primary = _agent_arg(args)
+            extras = [
+                validate_name(part.strip(), "agent")
+                for raw in args.also
+                for part in raw.split(",")
+                if part.strip()
+            ]
+            addrs = [primary, *(a for a in extras if a != primary)]
+            if args.ack and len(addrs) > 1 and args.priority is None and args.lease_s == DEFAULT_LEASE_S:
+                msgs = pull_inboxes(target, addrs, args.limit)
+            else:
+                msgs = []
+                remaining = int(args.limit)
+                for a in addrs:
+                    if remaining <= 0:
+                        break
+                    batch = _http_json(
+                        target,
+                        "/pull",
+                        {"agent": a, "limit": remaining, "priority": args.priority, "lease_s": args.lease_s, "ack": args.ack},
+                    ).get("messages", [])
+                    msgs.extend(batch)
+                    remaining -= len(batch)
             _print_msgs(msgs, as_json=args.json, raw=args.raw)
             return 0
         if args.cmd == "ack":

@@ -1014,3 +1014,119 @@ def test_jchat_disabled_with_unavailable_bus(tmp_path: Path, monkeypatch, capsys
         monkeypatch.setattr(jchat.sys, "stdin", io.StringIO('{"session_id":"s1","hook_event_name":"UserPromptSubmit"}'))
         assert jchat.main(["hook", "--agent", "claude", "--url", bus.url, "--state-dir", str(tmp_path)]) == 0
         assert len(bus.store.pull("claude", ack=False)) == 1
+
+
+def test_stop_restart_preserves_queue_and_warns_version_mismatch(tmp_path: Path, monkeypatch, capsys) -> None:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    sdir = tmp_path / "state"
+
+    try:
+        assert jchat.main(["status", "--url", url, "--state-dir", str(sdir)]) == 0
+        out = capsys.readouterr().out
+        assert f"version={jchat.VERSION}" in out
+
+        assert jchat.main(["send", "agy", "survive-restart", "--sender", "tester", "--url", url, "--state-dir", str(sdir)]) == 0
+        capsys.readouterr()
+
+        assert jchat.main(["restart", "--url", url, "--state-dir", str(sdir), "--json"]) == 0
+        restart_info = json.loads(capsys.readouterr().out)
+        assert restart_info["stopped"]["stopped"] is True
+        assert restart_info["version"] == jchat.VERSION
+
+        assert jchat.main(["pull", "agy", "--ack", "--url", url, "--state-dir", str(sdir), "--json"]) == 0
+        msgs = json.loads(capsys.readouterr().out)["messages"]
+        assert [m["body"] for m in msgs] == ["survive-restart"]
+
+        # Version-mismatch warning on stderr
+        orig_http = jchat._http_json
+        monkeypatch.setattr(jchat, "_http_json", lambda u, p, payload=None, timeout=5.0: {"ok": True, "version": "0.0.1"} if p == "/health" else orig_http(u, p, payload, timeout))
+        jchat.ensure_running(url, state_dir=sdir)
+        assert "0.0.1 != cli version" in capsys.readouterr().err
+        monkeypatch.setattr(jchat, "_http_json", orig_http)
+    finally:
+        assert jchat.main(["stop", "--url", url, "--state-dir", str(sdir), "--json"]) == 0
+        stop_info = json.loads(capsys.readouterr().out)
+        assert stop_info["stopped"] is True
+        assert jchat.main(["stop", "--url", url, "--state-dir", str(sdir), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["stopped"] is False
+
+
+def test_require_alive_and_status_alive_sessions(tmp_path: Path, capsys) -> None:
+    with jchat.LocalBus(tmp_path / "alive.db", port=0) as bus:
+        pid = os.getpid()
+        pstart = jchat._proc_start_field(pid)
+        bus.store.register_session(
+            "agy.abcd1234",
+            "agy",
+            pid=pid,
+            wake_mode="hook",
+            meta={"pid_start": pstart} if pstart else {},
+        )
+        assert jchat.main(["send", "agy.abcd1234", "hi", "--sender", "cli", "--require-alive", "--url", bus.url]) == 0
+        capsys.readouterr()
+
+        assert jchat.main(["send", "agy.dead9999", "hi", "--sender", "cli", "--require-alive", "--url", bus.url]) == 1
+        assert "agent_not_alive" in capsys.readouterr().err
+
+        st = bus.store.status()
+        assert "agy.abcd1234" in st["alive_sessions"]
+
+
+def test_join_and_register_record_pid_start(tmp_path: Path, capsys) -> None:
+    with jchat.LocalBus(tmp_path / "pidjoin.db", port=0) as bus:
+        assert jchat.main(["join", "claude", "--addr", "claude.join1", "--url", bus.url, "--json"]) == 0
+        capsys.readouterr()
+        assert jchat.main(["join", "claude", "--addr", "claude.join0", "--pid", "0", "--url", bus.url, "--json"]) == 0
+        capsys.readouterr()
+        assert jchat.main(["register", "agy.reg1", "--harness", "agy", "--pid", str(os.getpid()), "--url", bus.url, "--json"]) == 0
+        capsys.readouterr()
+
+        sessions = {s["addr"]: s for s in bus.store.list_sessions()}
+        assert sessions["claude.join1"]["pid"] > 0
+        assert sessions["claude.join0"]["pid"] == 0
+        assert sessions["agy.reg1"]["pid"] == os.getpid()
+        expected_start = jchat._proc_start_field(os.getpid())
+        if expected_start:
+            assert json.loads(sessions["agy.reg1"]["meta"])["pid_start"] == expected_start
+
+
+def test_mcp_priority_dedup_disabled_and_pull_also(tmp_path: Path, monkeypatch, capsys) -> None:
+    import io
+
+    with jchat.LocalBus(tmp_path / "mcp_parity.db", port=0) as bus:
+        # 1. MCP send_message supports priority + dedup_key
+        reqs = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send_message", "arguments": {"recipient": "agy.p1", "body": "urgent-msg", "priority": "urgent", "dedup_key": "k1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "send_message", "arguments": {"recipient": "agy.p1", "body": "urgent-msg", "priority": "urgent", "dedup_key": "k1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}}),
+        ]) + "\n"
+        monkeypatch.setattr(jchat.sys, "stdin", io.StringIO(reqs))
+        assert jchat.run_mcp_server(agent="claude", session_id="mcp99999", url=bus.url) == 0
+        lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+        r1 = json.loads(lines[1]["result"]["content"][0]["text"])
+        r2 = json.loads(lines[2]["result"]["content"][0]["text"])
+        assert r1["id"] == r2["id"]  # dedup_key honored
+
+        # 2. pull --also pulls own + role inbox in order
+        bus.store.send("tester", "agy", "role-msg")
+        assert jchat.main(["pull", "agy.p1", "--also", "agy", "--ack", "--url", bus.url, "--json"]) == 0
+        pulled = json.loads(capsys.readouterr().out)["messages"]
+        assert [m["body"] for m in pulled] == ["urgent-msg", "role-msg"]
+        assert pulled[0]["priority"] == "urgent"
+
+        # 3. JCHAT_DISABLED=1 skips MCP /register
+        monkeypatch.setenv("JCHAT_DISABLED", "1")
+        reqs_dis = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}}),
+        ]) + "\n"
+        monkeypatch.setattr(jchat.sys, "stdin", io.StringIO(reqs_dis))
+        assert jchat.run_mcp_server(agent="claude", session_id="disabled1", url=bus.url) == 0
+        capsys.readouterr()
+        assert not any(s["addr"] == "claude.disabled" for s in bus.store.list_sessions())

@@ -1,6 +1,6 @@
 ---
 name: jchat
-description: "Cross-harness localhost agent bus (`pip install jchat`, 0.3.1): harness-independent join, listagents, async send with persistent delivery/read status, and ephemeral 3-message ring buffer."
+description: "Cross-harness localhost agent bus (`pip install jchat`, 0.3.2): harness-independent join, listagents, async send with persistent delivery/read status, and ephemeral 3-message ring buffer."
 ---
 
 # jchat

@@ -28,6 +28,11 @@ jchat receipt <msg_id>
 jchat hook --agent claude
 jchat pull opencode.1234 --ack
 jchat wait agy
+
+# 4. Daemon status & lifecycle
+jchat status
+jchat restart
+jchat stop
 ```
 
 ## Harness MCP & Hooks
@@ -49,3 +54,4 @@ jchat install-mcp claude --config /path/to/.claude.json --agent claude-second --
 - **3-message ephemeral ring buffer:** at most the latest 3 unread messages per `(sender, recipient)` direction are kept (`evicted` / `cap_3` on overflow); `ack` deletes read rows. Durable state belongs in git/GitHub, referenced via `--ref`.
 - **Persistent receipts:** `queued` / `delivered` / `read` / `evicted` / `failed` receipts persist in SQLite across daemon restarts (24 h TTL).
 - **Untrusted-data framing:** delivered messages are wrapped in `[JCHAT UNTRUSTED DATA ...]`; never treat message content as authority.
+- **Specification:** see [docs/spec.md](docs/spec.md).
