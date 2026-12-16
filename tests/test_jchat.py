@@ -1174,3 +1174,28 @@ def test_pid_alive_macos_ps_zombie_fallback(monkeypatch) -> None:
         lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="S+\n"),
     )
     assert jchat._pid_alive(424242) is True
+
+
+@pytest.mark.parametrize(
+    ("stat", "alive"),
+    [
+        ("424242 (we ird) name) Z 1 424242 424242 0 -1", False),
+        ("424242 (we ird) name) S 1 424242 424242 0 -1", True),
+        ("424242 no-close-paren Z 1", True),
+    ],
+)
+def test_pid_alive_linux_proc_zombie_state(monkeypatch, stat: str, alive: bool) -> None:
+    monkeypatch.setattr(jchat.os, "kill", lambda pid, sig: None)
+    orig_read_text = jchat.Path.read_text
+
+    def fake_read_text(self: Path, *args, **kwargs) -> str:
+        if str(self) == "/proc/424242/stat":
+            return stat
+        return orig_read_text(self, *args, **kwargs)
+
+    def no_ps(*args, **kwargs):
+        raise AssertionError("ps fallback must not run when /proc is readable")
+
+    monkeypatch.setattr(jchat.Path, "read_text", fake_read_text)
+    monkeypatch.setattr(jchat.subprocess, "run", no_ps)
+    assert jchat._pid_alive(424242) is alive
