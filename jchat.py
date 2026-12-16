@@ -276,7 +276,7 @@ def _session_pid_start(row_dict: dict[str, Any]) -> str:
 
 
 def _pid_alive(pid: int) -> bool:
-    """Return True if pid <= 0 (untracked) or the process still exists."""
+    """Return True if pid <= 0 (untracked) or the process still exists and is not a zombie."""
     if pid <= 0:
         return True
     try:
@@ -287,6 +287,15 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat.rfind(")")
+        if rp != -1:
+            rest = stat[rp + 2:].split()
+            if rest and rest[0] == "Z":
+                return False
+    except OSError:
+        pass
     return True
 
 
