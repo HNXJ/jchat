@@ -12,4 +12,4 @@ Durable facts the human authorized. Agents propose and never edit. No state, no 
 
 ## Hosted CI eligibility
 
-`HNXJ/jchat` is a public PyPI package and runs hosted GitHub Actions (`.github/workflows/workflow.yml`, Python 3.11–3.15 test matrix and PyPI publish on GitHub release). Scope: `.github/workflows/workflow.yml`. Authorized: Hamm, 2026-12-13.
+`HNXJ/jchat` is a public PyPI package and runs hosted GitHub Actions (`.github/workflows/workflow.yml`, Python 3.11–3.15 test matrix and PyPI publish on GitHub release). Scope: `.github/workflows/workflow.yml`. Authorized: Hamm, 2026-12-16.

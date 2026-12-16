@@ -295,7 +295,13 @@ def _pid_alive(pid: int) -> bool:
             if rest and rest[0] == "Z":
                 return False
     except OSError:
-        pass
+        if sys.platform != "win32":
+            try:
+                r = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+                if r.returncode == 0 and r.stdout.strip().startswith("Z"):
+                    return False
+            except (OSError, subprocess.SubprocessError):
+                pass
     return True
 
 

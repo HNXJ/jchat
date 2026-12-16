@@ -1145,3 +1145,32 @@ def test_mcp_priority_dedup_disabled_and_pull_also(tmp_path: Path, monkeypatch, 
         assert jchat.run_mcp_server(agent="claude", session_id="disabled2", url="http://127.0.0.1:1", state_dir=no_dir) == 0
         capsys.readouterr()
         assert not no_dir.exists()
+
+
+def test_pid_alive_macos_ps_zombie_fallback(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(jchat.os, "kill", lambda pid, sig: None)
+    orig_read_text = jchat.Path.read_text
+
+    def fake_read_text(self: Path, *args, **kwargs) -> str:
+        if str(self) == "/proc/424242/stat":
+            raise FileNotFoundError(str(self))
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(jchat.Path, "read_text", fake_read_text)
+    monkeypatch.setattr(jchat.sys, "platform", "darwin")
+
+    monkeypatch.setattr(
+        jchat.subprocess,
+        "run",
+        lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="Z+\n"),
+    )
+    assert jchat._pid_alive(424242) is False
+
+    monkeypatch.setattr(
+        jchat.subprocess,
+        "run",
+        lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="S+\n"),
+    )
+    assert jchat._pid_alive(424242) is True
