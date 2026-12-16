@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@dev@adc507c · 2026-12-16
+Stamp: jchat@dev@41b73b3 · 2026-12-16
 Version: 0.3.2
 posture: active
 
@@ -8,16 +8,18 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Works (with evidence)
 
-- `0.3.1` baseline (`adc507c`): `DOCTOR: PASS (jchat 0.3.1)`, `44 passed in 10.70s`.
-- `0.3.2` implementation in progress on `dev`.
+- `jchat 0.3.2` (`41b73b3`): single-file stdlib localhost bus (`jchat.py`) with `stop`/`restart`, version-mismatch warning, `alive_sessions` + `--require-alive`, `join`/`register` `_harness_pid()` + `meta.pid_start`, MCP `priority`/`dedup_key`, `JCHAT_DISABLED=1` MCP registration guard, `pull --also`, and `docs/spec.md`.
+- 7-stack `artifacts/` control layer (`AGENTS.md`, `CLAUDE.md`, `artifacts/*`): `0` open items, `0` todos.
 
 ## Broken or in flight
 
-- Preparing `0.3.2` tests, package smoke check, and `artifacts_check.py --strict`.
+- None.
 
 ## Last gate results
 
-- Pending `0.3.2` test and `artifacts_check.py --strict` run.
+- `pytest -q tests/`: `48 passed in 11.83s` (`41b73b3`).
+- `python3 jchat.py doctor`: `DOCTOR: PASS (jchat 0.3.2)`.
+- Package install smoke (`pip install --no-deps` in fresh venv): `jchat --version` == `jchat 0.3.2`, `jchat doctor` PASS.
 
 ## Environment
 
@@ -25,4 +27,4 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Next action
 
-- Finish `0.3.2` verification, restamp `state.md`, and push `origin dev`.
+- Owner: fast-forward `main` <- `dev`, publish GitHub release `v0.3.2` (triggers PyPI publish), then run `~/.venvs/py315/bin/pip install -U "jchat==0.3.2" && jchat restart`.
