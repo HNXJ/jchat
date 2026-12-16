@@ -1189,7 +1189,7 @@ def test_pid_alive_linux_proc_zombie_state(monkeypatch, stat: str, alive: bool) 
     orig_read_text = jchat.Path.read_text
 
     def fake_read_text(self: Path, *args, **kwargs) -> str:
-        if str(self) == "/proc/424242/stat":
+        if self.as_posix() == "/proc/424242/stat":
             return stat
         return orig_read_text(self, *args, **kwargs)
 

@@ -19,7 +19,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Last gate results
 
-- `pytest -q tests/test_jchat.py`: `52 passed in 20.28s` (`5c10aa9`); the new test fails on a mutant with the Z check disabled (`1 failed, 3 passed`).
+- `pytest -q tests/test_jchat.py`: `52 passed in 20.28s` (`5c10aa9`); the new test fails on a mutant with the Z check disabled (`1 failed, 3 passed`, reproduced by the reviewer). One reviewer run had `test_stop_restart_preserves_queue_and_warns_version_mismatch` fail once (`1 failed, 51 passed`), passing on rerun: pre-existing flake, cause UNKNOWN (inferred timing/port).
 - `python3 jchat.py doctor`: `DOCTOR: PASS (jchat 0.3.2)`.
 
 ## Environment
