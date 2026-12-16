@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@dev@5c10aa9 · 2026-12-16
+Stamp: jchat@dev@e44235c · 2026-12-16
 Version: 0.3.2
 posture: active
 
