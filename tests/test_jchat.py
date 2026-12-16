@@ -1113,20 +1113,35 @@ def test_mcp_priority_dedup_disabled_and_pull_also(tmp_path: Path, monkeypatch, 
         r2 = json.loads(lines[2]["result"]["content"][0]["text"])
         assert r1["id"] == r2["id"]  # dedup_key honored
 
-        # 2. pull --also pulls own + role inbox in order
+        # 2. pull --also pulls own + role inbox in order, and limit <= 0 fails
+        assert jchat.main(["pull", "agy.p1", "--limit", "0", "--url", bus.url]) == 1
+        assert "limit must be positive" in capsys.readouterr().err
+
         bus.store.send("tester", "agy", "role-msg")
         assert jchat.main(["pull", "agy.p1", "--also", "agy", "--ack", "--url", bus.url, "--json"]) == 0
         pulled = json.loads(capsys.readouterr().out)["messages"]
         assert [m["body"] for m in pulled] == ["urgent-msg", "role-msg"]
         assert pulled[0]["priority"] == "urgent"
 
-        # 3. JCHAT_DISABLED=1 skips MCP /register
+        # 3. JCHAT_DISABLED=1 skips MCP /register (checked via list_agents mid-session) and avoids spawning daemon on initialize
         monkeypatch.setenv("JCHAT_DISABLED", "1")
         reqs_dis = "\n".join([
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
         ]) + "\n"
         monkeypatch.setattr(jchat.sys, "stdin", io.StringIO(reqs_dis))
         assert jchat.run_mcp_server(agent="claude", session_id="disabled1", url=bus.url) == 0
+        dis_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+        listed_sessions = json.loads(dis_lines[1]["result"]["content"][0]["text"])["sessions"]
+        assert not any(s["addr"] == "claude.disabled" for s in listed_sessions)
+
+        no_dir = tmp_path / "no_mcp_dir"
+        reqs_init_only = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}}),
+        ]) + "\n"
+        monkeypatch.setattr(jchat.sys, "stdin", io.StringIO(reqs_init_only))
+        assert jchat.run_mcp_server(agent="claude", session_id="disabled2", url="http://127.0.0.1:1", state_dir=no_dir) == 0
         capsys.readouterr()
-        assert not any(s["addr"] == "claude.disabled" for s in bus.store.list_sessions())
+        assert not no_dir.exists()

@@ -16,7 +16,7 @@ Single-process localhost (`127.0.0.1:8765`) communication substrate across harne
    - MCP: call `list_agents`.
    - CLI: `jchat listagents` (lists live addresses, harness, online/mode, queued count, and cwd).
 3. **Send async & track delivery/read status:**
-   - MCP: `send_message(recipient, body, kind?, ref?, reply_to?)` -> returns `id`; check later with `message_status(msg_id)` (`queued` -> `delivered` -> `read` or `evicted`).
+   - MCP: `send_message(recipient, body, kind?, ref?, priority?, dedup_key?, reply_to?)` -> returns `id`; check later with `message_status(msg_id)` (`queued` -> `delivered` -> `read` or `evicted`).
    - CLI: `jchat send <addr> "<body>" --sender <me> --ref git:HEAD` -> check `jchat receipt <id>`; read inbox via `check_inbox` / `jchat pull --ack` / `jchat wait <me>`.
 4. **Ephemeral 3-message ring buffer & git backing:**
    - Only the **latest 3 messages per `(sender, recipient)` direction** remain queued; sending a 4th evicts the oldest (`status: evicted`, `reason: cap_3`), and reading deletes the row (`status: read`).
@@ -25,7 +25,7 @@ Single-process localhost (`127.0.0.1:8765`) communication substrate across harne
 
 ## Setup (Owner-Run)
 
-`jchat install-hooks claude` edits `~/.claude/settings.json` (owner-governed); agents must not modify it unasked. Set `JCHAT_DISABLED=1` in isolated subagent/delegate environments to disable `jchat hook` cleanly.
+`jchat install-hooks claude` edits `~/.claude/settings.json` (owner-governed); agents must not modify it unasked. Set `JCHAT_DISABLED=1` in isolated subagent/delegate environments to disable `jchat hook` and MCP registration cleanly.
 
 ```bash
 jchat doctor

@@ -1123,6 +1123,7 @@ def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, An
     version = str(info.get("version") or "")
     if pid <= 0:
         raise JChatError("daemon reported invalid pid")
+    pstart = _proc_start_field(pid)
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -1133,7 +1134,8 @@ def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, An
         try:
             _http_json(target, "/health", timeout=0.25)
         except JChatError:
-            return {"stopped": True, "pid": pid, "version": version}
+            if not _pid_alive(pid) or (pstart and _proc_start_field(pid) not in ("", pstart)):
+                return {"stopped": True, "pid": pid, "version": version}
         time.sleep(0.05)
     raise JChatError(f"daemon pid {pid} did not stop within {timeout}s")
 
@@ -1573,9 +1575,9 @@ def run_mcp_server(
     parent_start = _proc_start_field(parent_pid)
 
     def _register() -> str:
-        bus_url = ensure_running(url, state_dir=state_dir)
         if _is_disabled():
-            return bus_url
+            return (url or default_url()).rstrip("/")
+        bus_url = ensure_running(url, state_dir=state_dir)
         _http_json(
             bus_url,
             "/register",
@@ -1712,11 +1714,12 @@ def run_mcp_server(
                     "error": {"code": -32603, "message": str(exc)},
                 })
     finally:
-        try:
-            raw_url = (url or default_url()).rstrip("/")
-            _http_json(raw_url, "/unregister", {"addr": self_addr}, timeout=0.5)
-        except Exception:
-            pass
+        if not _is_disabled():
+            try:
+                raw_url = (url or default_url()).rstrip("/")
+                _http_json(raw_url, "/unregister", {"addr": self_addr}, timeout=0.5)
+            except Exception:
+                pass
     return 0
 
 
@@ -2033,20 +2036,18 @@ def main(argv: list[str] | None = None) -> int:
             join_pid = _harness_pid() if args.pid is None else int(args.pid)
             join_start = _proc_start_field(join_pid) if join_pid > 0 else ""
             target = ensure_running(args.url, state_dir=sdir)
-            res = _http_json(
-                target,
-                "/register",
-                {
-                    "addr": addr,
-                    "harness": role,
-                    "session_id": raw_sid,
-                    "cwd": args.cwd,
-                    "title": args.title,
-                    "pid": join_pid,
-                    "wake_mode": "cli",
-                    "meta": {"pid_start": join_start} if join_start else {},
-                },
-            )
+            reg_payload: dict[str, Any] = {
+                "addr": addr,
+                "harness": role,
+                "session_id": raw_sid,
+                "cwd": args.cwd,
+                "title": args.title,
+                "pid": join_pid,
+                "wake_mode": "cli",
+            }
+            if join_start:
+                reg_payload["meta"] = {"pid_start": join_start}
+            res = _http_json(target, "/register", reg_payload)
             print(json.dumps(res) if args.json else res["addr"])
             return 0
         if args.cmd in ("leave", "unregister"):
@@ -2057,21 +2058,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "register":
             target = ensure_running(args.url, state_dir=sdir)
             reg_start = _proc_start_field(args.pid) if args.pid > 0 else ""
-            res = _http_json(
-                target,
-                "/register",
-                {
-                    "addr": args.addr,
-                    "harness": args.harness,
-                    "session_id": args.session_id,
-                    "cwd": args.cwd,
-                    "title": args.title,
-                    "pid": args.pid,
-                    "wake_mode": args.wake_mode,
-                    "config_dir": args.config_dir,
-                    "meta": {"pid_start": reg_start} if reg_start else {},
-                },
-            )
+            reg_payload = {
+                "addr": args.addr,
+                "harness": args.harness,
+                "session_id": args.session_id,
+                "cwd": args.cwd,
+                "title": args.title,
+                "pid": args.pid,
+                "wake_mode": args.wake_mode,
+                "config_dir": args.config_dir,
+            }
+            if reg_start:
+                reg_payload["meta"] = {"pid_start": reg_start}
+            res = _http_json(target, "/register", reg_payload)
             print(json.dumps(res) if args.json else f"registered {res['addr']} ({res['harness']})")
             return 0
         if args.cmd in ("listagents", "agents", "list"):
@@ -2169,6 +2168,8 @@ def main(argv: list[str] | None = None) -> int:
                 _print_msgs(msgs, as_json=args.json, raw=args.raw)
             return 0
         if args.cmd == "pull":
+            if int(args.limit) <= 0:
+                raise ValidationError("limit must be positive")
             target = ensure_running(args.url, state_dir=sdir)
             primary = _agent_arg(args)
             extras = [
@@ -2177,7 +2178,7 @@ def main(argv: list[str] | None = None) -> int:
                 for part in raw.split(",")
                 if part.strip()
             ]
-            addrs = [primary, *(a for a in extras if a != primary)]
+            addrs = list(dict.fromkeys([primary, *extras]))
             if args.ack and len(addrs) > 1 and args.priority is None and args.lease_s == DEFAULT_LEASE_S:
                 msgs = pull_inboxes(target, addrs, args.limit)
             else:
