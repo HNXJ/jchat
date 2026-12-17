@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@_temp_steer-040@5c24230 · 2026-12-17
+Stamp: jchat@_temp_steer-040@4db442a · 2026-12-17
 Version: 0.4.0 on the candidate branch (unreleased); PyPI and `main` at 0.3.2
 posture: active
 
@@ -9,7 +9,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 ## Works (with evidence)
 
 - `jchat 0.3.2` released (`main` == tag `v0.3.2` == `5ed102e`; PyPI `0.3.2`).
-- 0.4.0 candidate: one delivery contract for every harness (`docs/spec.md`, Delivery Contract). Hook events map to `turn` / `mid` / `end` phases (`HOOK_FORMATS`); `jchat hook --format text|agy|cursor|copilot` (`--event` for Copilot). `end` continues a turn once and never after a continuation or an abnormal finish. Waiters lease and mark `read` only after the reply is written to an open peer. Hook runs always state the steer flag. Dedup hits report the stored mode per target (`delivery`, `dedup: true`). Claude-format hooks run by Cursor (`cursor_version`) or Copilot (`COPILOT_HOOK_DEPTH`) are ignored. A daemon reply cut off mid-body (stop/restart polling) raises `UnreachableError`, not a raw `http.client` error.
+- 0.4.0 candidate: one delivery contract for every harness (`docs/spec.md`, Delivery Contract). Hook events map to `turn` / `mid` / `end` phases (`HOOK_FORMATS`); `jchat hook --format text|agy|cursor|copilot` (`--event` for Copilot). `end` continues a turn once and never after a continuation or an abnormal finish. Waiters lease and mark `read` only after the reply is written to an open peer (checked again just before the write). One hook run takes at most 5 messages (`HOOK_MAX_MESSAGES`), so the output stays under the 10,000-character context limit of Cursor, which drops anything longer, and of Claude Code. Hook runs always state the steer flag. Dedup hits report the stored mode per target (`delivery`, `dedup: true`). Claude-format hooks run by Cursor (`cursor_version`) or Copilot (`COPILOT_HOOK_DEPTH`) are ignored. A daemon reply cut off mid-body (stop/restart polling) raises `UnreachableError`, not a raw `http.client` error.
 - Live e2e on real harness CLIs (isolated bus, project-level hooks, `JCHAT_DISABLED=1` for user-level hooks), 2026-12-17: matrix in `docs/spec.md`. Claude Code, agy 1.6.0 and Copilot CLI 1.0.128 deliver in tool-running and active turns, keep messages queued when killed, and deliver after an idle resume; Cursor CLI print mode delivers at `postToolUse` only (no `stop` / `beforeSubmitPrompt` events). `jchat wait`: read in about 0.04 s; a killed waiter leaves messages queued.
 - opencode 2.4.4: `/api/session/{id}/synthetic` accepts idempotent steer items without starting the agent (scratch session, via `opencode api`, no credential read); not wired (no session mapping, no model to verify, acceptance is not a read). opencode loads a config with a `hooks` key and drops it (`opencode debug config`), so `install-hooks opencode` is inert but harmless.
 - Claude Code channels: documented, not wired (per-launch opt-in, ignored under `-p`, org policy gate, no delivery acknowledgement).
@@ -18,12 +18,12 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Broken or in flight
 
-- 0.4.0 candidate awaits independent review and promotion to `dev`.
+- Nothing in flight. 0.4.0 candidate integrated into `dev`; reviewer ACCEPT at `4db442a` (second pass, after REVISE on `5c24230`). Interactive Cursor stays unverified live.
 
 ## Last gate results
 
-- `pytest -q tests/test_jchat.py`: `71 passed` on py3.15 and py3.14 (`jarness-test`). Before the `_http_json` fix, `test_stop_restart_preserves_queue_and_warns_version_mismatch` failed 2 of 24 full runs with `IncompleteRead`; the new test reproduced it red; after the fix that test passed 40 of 40 runs alone.
-- Mutation check (13 mutants on the contract code, full test file each): 13 killed.
+- `pytest -q tests/test_jchat.py`: `73 passed` on py3.15 and py3.14 (`jarness-test`). Before the `_http_json` fix, `test_stop_restart_preserves_queue_and_warns_version_mismatch` failed 2 of 24 full runs with `IncompleteRead`; the new test reproduced it red; after the fix that test passed 40 of 40 runs alone.
+- Mutation check (17 mutants on the contract code, full test file each): 17 killed, including the pre-write peer check, the Cursor abnormal-finish guard, the hook cap and the `HTTPException` mapping.
 - `jchat doctor`: `DOCTOR: PASS (jchat 0.4.0)`, from source and from a freshly built `jchat-0.4.0-py3-none-any.whl` in a scratch venv.
 
 ## Environment
