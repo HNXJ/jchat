@@ -139,7 +139,10 @@ def test_event_wait_wakes_immediately_and_tracks_online(tmp_path: Path) -> None:
         assert len(got) == 1
         assert got[0]["body"] == "wake @claude now"
         assert "agy" not in jchat._http_json(bus.url, "/status")["online_agents"]
-        # claude still has its @claude copy queued, agy copy was hard-deleted on wait ack
+        # claude still has its @claude copy queued, agy copy is deleted once the wait reply is written
+        deadline = time.monotonic() + 2.0
+        while jchat._http_json(bus.url, "/status")["queue_depth"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert jchat._http_json(bus.url, "/status")["queue_depth"] == 1
 
 
@@ -586,6 +589,20 @@ def test_hook_via_shell_registers_harness_pid_not_shell(tmp_path: Path) -> None:
         s = bus.store.get_session("claude.3333cccc")
         assert s is not None and s["pid"] == os.getpid()
         assert "claude.3333cccc" in [x["addr"] for x in bus.store.list_sessions()]
+
+
+def test_hook_via_shebang_wrapper_script_registers_harness_pid(tmp_path: Path) -> None:
+    """A wrapper script run by its shebang is a shell named after the script; it exits with the hook too."""
+    with jchat.LocalBus(tmp_path / "hookpid.db", port=0) as bus:
+        wrapper = tmp_path / "my-hook-wrapper"
+        wrapper.write_text(
+            f"#!/bin/bash\n'{sys.executable}' '{Path(jchat.__file__).resolve()}' hook --agent claude --url {bus.url}\n"
+        )
+        wrapper.chmod(0o755)
+        payload = json.dumps({"session_id": "4444dddd-1", "cwd": str(tmp_path)})
+        subprocess.run([str(wrapper)], input=payload, capture_output=True, text=True, check=True)
+        s = bus.store.get_session("claude.4444dddd")
+        assert s is not None and s["pid"] == os.getpid()
 
 
 def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
@@ -1450,6 +1467,59 @@ def test_cursor_and_copilot_hooks_follow_the_unified_contract(
             assert out["decision"] == "block"
         out = hook(turn)
         assert "queue one" in json.dumps(out) and st.receipt(q)["status"] == "read"
+
+
+def test_waiter_that_disconnects_goes_offline_and_takes_nothing(tmp_path: Path) -> None:
+    """A killed `jchat wait` must not keep counting as online, and must not turn a message into a false read."""
+    import socket as _socket
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        port = int(bus.url.rsplit(":", 1)[1])
+        conn = _socket.create_connection(("127.0.0.1", port))
+        conn.sendall(b"GET /wait?agent=gone&timeout=30 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        deadline = time.monotonic() + 3
+        while "gone" not in bus.store.status()["online_agents"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert "gone" in bus.store.status()["online_agents"]
+        conn.close()  # what the kernel does for a killed waiter
+        deadline = time.monotonic() + 3
+        while "gone" in bus.store.status()["online_agents"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert "gone" not in bus.store.status()["online_agents"]
+        res = bus.store.send("x", "gone", "for a live reader")
+        assert _routes(res)["gone"][0] != "wait"
+        assert bus.store.receipt(res["id"])["status"] == "queued"
+        assert [m["body"] for m in bus.store.pull("gone", ack=True)] == ["for a live reader"]
+
+
+def test_waiter_delivery_is_read_only_after_the_reply_is_written(tmp_path: Path) -> None:
+    store = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        mid = store.send("x", "w", "hold me")["id"]
+        msgs = store.wait_for("w", timeout=1, ack=False)
+        assert [m["id"] for m in msgs] == [mid] and store.receipt(mid)["status"] == "delivered"
+        store.settle([mid], delivered=False)  # the reply never reached the waiter
+        assert store.receipt(mid)["status"] == "queued"
+        again = store.wait_for("w", timeout=1, ack=False)
+        assert [m["id"] for m in again] == [mid]
+        store.settle([mid], delivered=True)
+        assert store.receipt(mid)["status"] == "read" and store.pull("w", ack=True) == []
+    finally:
+        store.close()
+
+
+def test_queue_mode_message_to_a_blocked_waiter_reports_the_wait_route(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        got: list[dict[str, object]] = []
+        t = threading.Thread(target=lambda: got.extend(jchat.wait_messages("w", url=bus.url, timeout=5.0)), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 3
+        while "w" not in bus.store.status()["online_agents"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        res = bus.store.send("x", "w", "between turns", delivery="queue")
+        t.join(timeout=5)
+        assert _routes(res)["w"] == ("wait", "")
+        assert [m["body"] for m in got] == ["between turns"] and bus.store.receipt(res["id"])["status"] == "read"
 
 
 def test_claude_hooks_run_by_cursor_leave_claudes_inbox_alone(

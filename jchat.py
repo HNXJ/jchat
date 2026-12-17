@@ -11,6 +11,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ MAX_TTL_S = 604800
 DEFAULT_LEASE_S = 30.0
 RECEIPT_TTL_S = 86400.0
 MAX_WAIT_CHUNK_S = 60.0
+WAIT_LIVENESS_S = 0.5  # how often a blocked waiter's connection is checked for EOF
 DEFAULT_STALE_SESSION_S = 3600.0
 DEFAULT_MAX_PER_SIDE = 3
 KINDS = ("notify", "verify", "claim", "ask", "status")
@@ -351,10 +353,18 @@ def _harness_pid() -> int:
         if info is None:
             return pid
         ppid, comm = info
-        if comm not in _SHELLS or ppid <= 1:
+        if not (comm in _SHELLS or _exe_name(pid) in _SHELLS) or ppid <= 1:
             return pid
         pid = ppid
     return pid
+
+
+def _exe_name(pid: int) -> str:
+    """Executable basename: a hook wrapper script run by its shebang is named after the script, not the shell."""
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        return ""
 
 
 def _is_disabled() -> bool:
@@ -580,11 +590,11 @@ class BusStore:
         out: list[dict[str, str]] = []
         rows = [dict(r) for r in self._conn.execute("SELECT * FROM sessions").fetchall()]
         for target, delivery in modes.items():
+            if self._waiters.get(target, 0) > 0:  # a blocked waiter sits between turns: it takes either mode
+                out.append({"target": target, "route": "wait", "reason": ""})
+                continue
             if delivery == "queue":
                 out.append({"target": target, "route": "queue", "reason": "queue_requested"})
-                continue
-            if self._waiters.get(target, 0) > 0:
-                out.append({"target": target, "route": "wait", "reason": ""})
                 continue
             live = [r for r in rows if target in (r["addr"], r["harness"]) and _session_alive(r)]
             steer = sorted({str(_session_meta(r).get("steer") or "") for r in live} - {""})
@@ -666,7 +676,10 @@ class BusStore:
         timeout: float = MAX_WAIT_CHUNK_S,
         limit: int = 20,
         ack: bool = True,
+        alive: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
+        """With `alive` (the waiter's connection is still open), a waiter that went away stops counting as
+        online within WAIT_LIVENESS_S and takes nothing."""
         validate_name(agent, "agent")
         if limit <= 0:
             raise ValidationError("limit must be positive")
@@ -682,6 +695,8 @@ class BusStore:
                 self._waiters[t] = self._waiters.get(t, 0) + 1
             try:
                 while not self._closing:
+                    if alive is not None and not alive():
+                        return []
                     msgs: list[dict[str, Any]] = []
                     for t in targets:
                         rem_limit = limit - len(msgs)
@@ -693,7 +708,7 @@ class BusStore:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return []
-                    self._notify_cond.wait(timeout=remaining)
+                    self._notify_cond.wait(timeout=remaining if alive is None else min(remaining, WAIT_LIVENESS_S))
                 return []
             finally:
                 for t in targets:
@@ -702,6 +717,22 @@ class BusStore:
                         self._waiters.pop(t, None)
                     else:
                         self._waiters[t] = rem
+
+    def settle(self, msg_ids: Sequence[str], *, delivered: bool) -> None:
+        """Second phase of a waiter delivery: read once the reply was written, else back in the queue."""
+        if not msg_ids:
+            return
+        placeholders = ",".join("?" for _ in msg_ids)
+        with self._lock:
+            if delivered:
+                self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", list(msg_ids))
+            else:
+                self._conn.execute(f"UPDATE messages SET lease_until = 0 WHERE id IN ({placeholders})", list(msg_ids))
+            for mid in msg_ids:
+                self._record_receipt(mid, "read" if delivered else "queued")
+            self._conn.commit()
+            if not delivered:
+                self._notify_cond.notify_all()
 
     def ack(self, msg_id: str, agent: str) -> dict[str, Any]:
         if not msg_id:
@@ -891,16 +922,26 @@ class LocalBus:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _reply(self, code: int, payload: dict[str, Any]) -> None:
+            def _reply(self, code: int, payload: dict[str, Any]) -> bool:
+                """True when the whole reply reached the socket (the peer may still drop it unread)."""
                 raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
                 try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
                     self.wfile.write(raw)
-                except BrokenPipeError:
-                    pass
+                    return True
+                except OSError:  # broken pipe, reset: the client went away
+                    return False
+
+            def _peer_open(self) -> bool:
+                """The waiting client has not closed its end (EOF on a peek means it exited or was killed)."""
+                try:
+                    ready, _, _ = select.select([self.connection], [], [], 0)
+                    return not ready or self.connection.recv(1, socket.MSG_PEEK) != b""
+                except OSError:
+                    return False
 
             def _check_origin_and_host(self) -> bool:
                 if self.headers.get("Origin"):
@@ -957,8 +998,13 @@ class LocalBus:
                         ack = (qs.get("ack") or ["1"])[0] != "0"
                         also_raw = (qs.get("also") or [""])[0]
                         also = tuple(part.strip() for part in also_raw.split(",") if part.strip())
-                        msgs = store.wait_for(agent, extra_agents=also, timeout=timeout, limit=limit, ack=ack)
-                        self._reply(200, {"messages": msgs})
+                        # lease first, read only once the reply is written: a waiter killed mid-delivery loses nothing
+                        msgs = store.wait_for(agent, extra_agents=also, timeout=timeout, limit=limit, ack=False,
+                                              alive=self._peer_open)
+                        # check before writing: a client that read its reply closes the connection at once
+                        sent = self._peer_open() and self._reply(200, {"messages": msgs})
+                        if ack or not sent:
+                            store.settle([m["id"] for m in msgs], delivered=sent)
                     elif parsed.path.startswith("/receipt/"):
                         msg_id = urllib.parse.unquote(parsed.path[len("/receipt/"):])
                         rec = store.receipt(msg_id)
@@ -1941,6 +1987,10 @@ def run_doctor() -> int:
 
             pulled = _http_json(bus.url, "/pull", {"agent": "claude", "ack": True})
             assert len(pulled.get("messages", [])) == 1
+            # the waiter's copy turns read just after its reply is written: allow that moment
+            deadline = time.monotonic() + 2.0
+            while _http_json(bus.url, "/status")["queue_depth"] and time.monotonic() < deadline:
+                time.sleep(0.02)
             assert _http_json(bus.url, "/status")["queue_depth"] == 0
     print(f"DOCTOR: PASS (jchat {VERSION})")
     return 0
