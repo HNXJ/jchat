@@ -61,7 +61,7 @@ LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches th
 # Antigravity runs PreInvocation before every model call; `invocationNum` 0 is the turn boundary.
 HOOK_FORMATS: dict[str, dict[str, str]] = {
     "text": {"SessionStart": "turn", "UserPromptSubmit": "turn", "PostToolUse": "mid", "Stop": "end"},  # Claude Code
-    "agy": {"SessionStart": "turn", "PreInvocation": "mid"},
+    "agy": {"SessionStart": "turn", "PreInvocation": "mid", "Stop": "end"},
     "cursor": {"sessionStart": "turn", "beforeSubmitPrompt": "turn", "postToolUse": "mid", "stop": "end"},
     "copilot": {"sessionStart": "turn", "userPromptSubmitted": "turn", "postToolUse": "mid", "agentStop": "end"},
 }
@@ -528,6 +528,7 @@ class BusStore:
             ids: list[str] = []
             evicted: list[str] = []
             modes: dict[str, str] = {}  # per target: a dedup hit keeps the stored message's mode
+            hits: set[str] = set()
             for target in targets:
                 modes[target] = delivery
                 if dedup_key:
@@ -539,6 +540,7 @@ class BusStore:
                     if existing:
                         ids.append(existing["id"])
                         modes[target] = existing["delivery"]
+                        hits.add(target)
                         continue
                 msg_id = uuid.uuid4().hex
                 self._conn.execute(
@@ -571,6 +573,10 @@ class BusStore:
                             evicted.append(oid)
             self._conn.commit()
             routes = self._steer_routes(modes)
+            for r in routes:
+                r["delivery"] = modes[r["target"]]
+                if r["target"] in hits:
+                    r["dedup"] = True  # an earlier copy still queued: no new message, its mode stands
             self._notify_cond.notify_all()
             return {
                 "id": ids[0],
@@ -579,7 +585,7 @@ class BusStore:
                 "evicted": evicted,
                 "status": "queued",
                 "reason": "",
-                "delivery": delivery,
+                "delivery": modes[targets[0]],  # the mode of `id`; per target in `steer`
                 "steer": routes,
             }
 
@@ -2060,6 +2066,8 @@ def _hook_output(fmt: str, event: str, phase: str, text: str) -> dict[str, Any] 
     """What the harness reads back from the hook. None: print the messages as plain text (Claude turn
     boundaries, where plain stdout reaches the model). Formats that parse stdout strictly get `{}` when empty."""
     if fmt == "agy":
+        if phase == "end":
+            return {"decision": "continue", "reason": text} if text else {}
         return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
     if fmt == "cursor":
         return ({"followup_message": text} if phase == "end" else {"additional_context": text}) if text else {}
@@ -2080,9 +2088,15 @@ def _foreign_harness(payload: dict[str, Any]) -> bool:
 
 
 def _stop_reentry(payload: dict[str, Any]) -> bool:
-    """The finishing turn already continued for a hook (Claude/Copilot flags, Cursor loop count)."""
+    """Do not continue this finish: the turn already continued once for a hook (Claude/Copilot flags, Cursor
+    loop count, Antigravity continuationActive), or it ended abnormally (error, cancel, limits)."""
     loops = payload.get("loop_count")
-    return bool(payload.get("stop_hook_active") or payload.get("stopHookActive")) or (type(loops) is int and loops > 0)
+    if any(payload.get(k) for k in ("stop_hook_active", "stopHookActive", "continuationActive")):
+        return True
+    if type(loops) is int and loops > 0:
+        return True
+    reason, status = payload.get("terminationReason"), payload.get("status")
+    return (reason is not None and reason != "NO_TOOL_CALL") or (status is not None and status != "completed")
 
 
 def _send_line(res: dict[str, Any]) -> str:

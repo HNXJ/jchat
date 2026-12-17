@@ -415,8 +415,8 @@ def test_install_hooks_agy_writes_native_hooks_json(tmp_path: Path) -> None:
     jchat.install_hooks("agy", "agy", settings_path=hooks, legacy_path=legacy)
     data = json.loads(hooks.read_text(encoding="utf-8"))
     assert data["other"] == {"Stop": [{"command": "x"}]}
-    assert set(data["jchat"]) == {"SessionStart", "PreInvocation"}
-    for event in ("SessionStart", "PreInvocation"):
+    assert set(data["jchat"]) == {"SessionStart", "PreInvocation", "Stop"}
+    for event in ("SessionStart", "PreInvocation", "Stop"):
         (handler,) = data["jchat"][event]  # idempotent: exactly one, flat (no matcher wrapper)
         assert handler["type"] == "command"
         assert handler["command"].endswith("hook --agent agy --format agy --steer")
@@ -1374,6 +1374,20 @@ def test_agy_preinvocation_steers_mid_turn_and_takes_everything_at_turn_start(
         st.send("claude", "claude", "bool", delivery="queue")
         assert "bool" in text(agy(True))  # a bool is not a count: turn start, not mid-turn steering
 
+        def stop(**extra: object) -> dict:
+            payload = {"conversationId": SID_A, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", **extra}
+            return json.loads(_run_hook(monkeypatch, capsys, bus.url, tmp_path, payload, "--format", "agy"))
+
+        # Stop: a steer message that arrived during pure reasoning continues the finished turn, once
+        s2 = st.send("claude", "claude", "late steer")["id"]
+        q2 = st.send("claude", "claude", "late queue", delivery="queue")["id"]
+        assert stop(continuationActive=True) == {} and st.receipt(s2)["status"] == "queued"
+        assert stop(terminationReason="USER_CANCELED") == {} and st.receipt(s2)["status"] == "queued"
+        out = stop()
+        assert out["decision"] == "continue" and "late steer" in out["reason"] and "late queue" not in out["reason"]
+        assert st.receipt(s2)["reason"] == "steered:hook:Stop" and st.receipt(q2)["status"] == "queued"
+        assert stop() == {}
+
 
 def test_dedup_hit_reports_the_stored_delivery_mode(tmp_path: Path) -> None:
     with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
@@ -1381,6 +1395,15 @@ def test_dedup_hit_reports_the_stored_delivery_mode(tmp_path: Path) -> None:
         again = bus.store.send("agy", "nobody", "x", dedup_key="k")  # steer request, same message
         assert again["id"] == first["id"]
         assert _routes(again) == {"nobody": ("queue", "queue_requested")}
+        assert again["delivery"] == "queue" and again["steer"][0]["delivery"] == "queue" and again["steer"][0]["dedup"]
+        assert "dedup" not in first["steer"][0]
+        # two targets, one a dedup hit: each route says its own mode; the top level is that of `id`
+        bus.store.send("agy", "other", "y", dedup_key="k2", delivery="queue")
+        mixed = bus.store.send("agy", "fresh", "y @other", dedup_key="k2")
+        by = {r["target"]: r for r in mixed["steer"]}
+        assert by["fresh"]["delivery"] == "steer" and "dedup" not in by["fresh"]
+        assert by["other"]["delivery"] == "queue" and by["other"]["dedup"]
+        assert mixed["delivery"] == "steer"
 
 
 def test_pre_steering_database_migrates_and_old_rows_stay_queue_only(tmp_path: Path) -> None:
@@ -1519,7 +1542,11 @@ def test_queue_mode_message_to_a_blocked_waiter_reports_the_wait_route(tmp_path:
         res = bus.store.send("x", "w", "between turns", delivery="queue")
         t.join(timeout=5)
         assert _routes(res)["w"] == ("wait", "")
-        assert [m["body"] for m in got] == ["between turns"] and bus.store.receipt(res["id"])["status"] == "read"
+        assert [m["body"] for m in got] == ["between turns"]
+        deadline = time.monotonic() + 2.0  # read once the server has written the reply; delivered until then
+        while bus.store.receipt(res["id"])["status"] != "read" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert bus.store.receipt(res["id"])["status"] == "read"
 
 
 def test_claude_hooks_run_by_cursor_leave_claudes_inbox_alone(
