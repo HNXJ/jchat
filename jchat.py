@@ -511,14 +511,18 @@ class BusStore:
 
             ids: list[str] = []
             evicted: list[str] = []
+            modes: dict[str, str] = {}  # per target: a dedup hit keeps the stored message's mode
             for target in targets:
+                modes[target] = delivery
                 if dedup_key:
                     existing = self._conn.execute(
-                        "SELECT id FROM messages WHERE sender = ? AND recipient = ? AND dedup_key = ? AND expires_at > ?",
+                        "SELECT id, delivery FROM messages WHERE sender = ? AND recipient = ? AND dedup_key = ? "
+                        "AND expires_at > ?",
                         (sender, target, dedup_key, now),
                     ).fetchone()
                     if existing:
                         ids.append(existing["id"])
+                        modes[target] = existing["delivery"]
                         continue
                 msg_id = uuid.uuid4().hex
                 self._conn.execute(
@@ -550,7 +554,7 @@ class BusStore:
                             self._record_receipt(oid, "evicted", f"cap_{self.max_per_side}")
                             evicted.append(oid)
             self._conn.commit()
-            routes = self._steer_routes(targets, delivery)
+            routes = self._steer_routes(modes)
             self._notify_cond.notify_all()
             return {
                 "id": ids[0],
@@ -563,13 +567,13 @@ class BusStore:
                 "steer": routes,
             }
 
-    def _steer_routes(self, targets: Sequence[str], delivery: str) -> list[dict[str, str]]:
+    def _steer_routes(self, modes: dict[str, str]) -> list[dict[str, str]]:
         """Expected route per target. Every message is queued first, so the queue is the fallback; a
         steer route only says where the recipient's live session can pick it up before its next turn.
         Receipts stay `queued` until a consumer actually takes the message."""
         out: list[dict[str, str]] = []
         rows = [dict(r) for r in self._conn.execute("SELECT * FROM sessions").fetchall()]
-        for target in targets:
+        for target, delivery in modes.items():
             if delivery == "queue":
                 out.append({"target": target, "route": "queue", "reason": "queue_requested"})
                 continue
@@ -2331,7 +2335,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
             steer_event = event if event in STEER_HOOK_EVENTS.get(args.format, ()) else ""
             inv = payload.get("invocationNum")
-            if steer_event == "PreInvocation" and not (isinstance(inv, int) and inv > 0):
+            if steer_event == "PreInvocation" and not (type(inv) is int and inv > 0):
                 steer_event = ""  # first model call of the turn: the turn boundary takes everything
             if steer_event == "Stop" and payload.get("stop_hook_active"):
                 return 0  # this turn already continued once for a message: the rest waits for the next turn

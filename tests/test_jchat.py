@@ -1347,6 +1347,16 @@ def test_agy_preinvocation_steers_mid_turn_and_takes_everything_at_turn_start(
         assert "queue msg" in text(agy(0)) and st.receipt(q1)["reason"] == ""  # turn start takes the queue
         st.send("claude", "claude", "both")
         assert "both" in text(agy("x"))  # malformed invocationNum: treated as turn start, never a crash
+        st.send("claude", "claude", "bool", delivery="queue")
+        assert "bool" in text(agy(True))  # a bool is not a count: turn start, not mid-turn steering
+
+
+def test_dedup_hit_reports_the_stored_delivery_mode(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        first = bus.store.send("agy", "nobody", "x", dedup_key="k", delivery="queue")
+        again = bus.store.send("agy", "nobody", "x", dedup_key="k")  # steer request, same message
+        assert again["id"] == first["id"]
+        assert _routes(again) == {"nobody": ("queue", "queue_requested")}
 
 
 def test_pre_steering_database_migrates_and_old_rows_stay_queue_only(tmp_path: Path) -> None:
