@@ -170,7 +170,7 @@ def test_install_hooks_idempotent_and_strips_mcp(tmp_path: Path) -> None:
     assert data["unrelated"] == {"ok": True}
     assert "jchat" not in data["mcpServers"]
     assert data["mcpServers"]["other"] == {"x": 1}
-    for ev in (*jchat.HOOK_EVENTS, *jchat.STEER_HOOK_EVENTS["text"]):
+    for ev in jchat.HOOK_FORMATS["text"]:
         assert len(data["hooks"][ev]) == 1
 
     jchat.install_hooks("claude", "claude", remove=True, settings_path=settings)
@@ -381,8 +381,8 @@ def test_install_hooks_claude_drops_legacy_pretooluse_entry(tmp_path: Path) -> N
     jchat.install_hooks("claude", "claude", settings_path=settings)
     hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
     assert hooks["PreToolUse"] == [other]
-    assert set(hooks) == {"PreToolUse", *jchat.HOOK_EVENTS, *jchat.STEER_HOOK_EVENTS["text"]}
-    assert "PreToolUse" not in jchat.HOOK_EVENTS
+    assert set(hooks) == {"PreToolUse", *jchat.HOOK_FORMATS["text"]}
+    assert "PreToolUse" not in jchat.HOOK_FORMATS["text"]
 
 
 def test_hook_agy_format_emits_inject_steps_or_empty_object(
@@ -1259,10 +1259,17 @@ def test_posttooluse_hook_steers_only_steer_messages_once(
         assert st.receipt(queued)["status"] == "queued"
         # no duplicate: the next tool boundary has nothing to inject
         assert _run_hook(monkeypatch, capsys, bus.url, tmp_path, post) == ""
-        # the session is now known to steer, and a turn-boundary re-registration keeps that
-        _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": SID_A, "hook_event_name": "UserPromptSubmit"})
-        assert json.loads(st.get_session("claude.aaaaaaaa")["meta"])["steer"] == "hook"
+        # the session is now known to steer; an installed turn hook (--steer) keeps that, an MCP join too
+        meta = lambda: json.loads(st.get_session("claude.aaaaaaaa")["meta"])  # noqa: E731
+        prompt = {"session_id": SID_A, "hook_event_name": "UserPromptSubmit"}
+        _run_hook(monkeypatch, capsys, bus.url, tmp_path, prompt, "--steer")
+        assert meta()["steer"] == "hook"
         assert st.receipt(queued)["status"] == "read" and st.receipt(queued)["reason"] == ""
+        st.register_session("claude.aaaaaaaa", "claude", pid=os.getpid(), wake_mode="mcp", meta={"pid_start": "1"})
+        assert meta()["steer"] == "hook"
+        # a turn hook without the in-turn hooks (removed, or a config without them) clears the stale claim
+        _run_hook(monkeypatch, capsys, bus.url, tmp_path, prompt)
+        assert "steer" not in meta()
 
 
 def test_stop_hook_continues_the_turn_once_then_leaves_the_rest_queued(
@@ -1405,3 +1412,82 @@ def test_cli_and_mcp_sends_steer_by_default_and_queue_on_request(
         sent = [json.loads(json.loads(line)["result"]["content"][0]["text"]) for line in proc.stdout.splitlines()]
         assert [s["delivery"] for s in sent] == ["steer", "queue"]
         assert [m["delivery"] for m in bus.store.pull("nobody", ack=True)] == ["steer", "queue", "steer", "queue"]
+
+
+@pytest.mark.parametrize(
+    ("fmt", "sid_key", "mid", "end", "turn", "mid_key", "end_out"),
+    [
+        ("cursor", "session_id", "postToolUse", "stop", "beforeSubmitPrompt", "additional_context", "followup_message"),
+        ("copilot", "sessionId", "postToolUse", "agentStop", "userPromptSubmitted", "additionalContext", "reason"),
+    ],
+)
+def test_cursor_and_copilot_hooks_follow_the_unified_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fmt: str, sid_key: str, mid: str, end: str, turn: str, mid_key: str, end_out: str,
+) -> None:
+    """mid: steer only, as context; end: steer only, continues the turn once; turn: everything. Always JSON."""
+    def hook(event: str, **extra: object) -> dict[str, object]:
+        payload = {sid_key: SID_A, **extra}  # Copilot omits the event name: the installed command passes --event
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path, payload, "--agent", fmt, "--format", fmt, "--event", event)
+        return json.loads(out)
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        st = bus.store
+        a = st.send("x", fmt, "steer one")["id"]
+        q = st.send("x", fmt, "queue one", delivery="queue")["id"]
+        out = hook(mid)
+        assert set(out) == {mid_key} and "steer one" in str(out[mid_key]) and "queue one" not in str(out[mid_key])
+        assert st.receipt(a)["reason"] == f"steered:hook:{mid}" and st.receipt(q)["status"] == "queued"
+        assert hook(mid) == {}  # no duplicate, and still valid JSON for the harness
+        assert json.loads(st.get_session(f"{fmt}.aaaaaaaa")["meta"])["steer"] == "hook"
+        b = st.send("x", fmt, "steer two")["id"]
+        reentry = {"loop_count": 1} if fmt == "cursor" else {"stopHookActive": True}
+        assert hook(end, **reentry) == {}  # the turn already continued once: the message waits
+        assert st.receipt(b)["status"] == "queued"
+        out = hook(end)
+        assert "steer two" in str(out[end_out]) and st.receipt(b)["reason"] == f"steered:hook:{end}"
+        if fmt == "copilot":
+            assert out["decision"] == "block"
+        out = hook(turn)
+        assert "queue one" in json.dumps(out) and st.receipt(q)["status"] == "read"
+
+
+def test_claude_hooks_run_by_cursor_leave_claudes_inbox_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cursor also runs ~/.claude/settings.json hooks; its payloads carry cursor_version."""
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        mid = bus.store.send("x", "claude", "for claude only")["id"]
+        payload = {"session_id": SID_A, "hook_event_name": "UserPromptSubmit", "cursor_version": "2026.12.15"}
+        assert _run_hook(monkeypatch, capsys, bus.url, tmp_path, payload) == ""
+        assert bus.store.receipt(mid)["status"] == "queued"
+        assert bus.store.get_session("claude.aaaaaaaa") is None
+
+
+def test_install_hooks_cursor_and_copilot(tmp_path: Path) -> None:
+    cursor = tmp_path / "hooks.json"
+    legacy = tmp_path / "mcp.json"
+    cursor.write_text(json.dumps({"version": 1, "hooks": {"stop": [{"command": "audit.sh"}]}}), encoding="utf-8")
+    legacy.write_text(json.dumps({"mcpServers": {"jchat": {"command": "jchat"}}}), encoding="utf-8")
+    for _ in range(2):
+        jchat.install_hooks("cursor", "cursor", settings_path=cursor, legacy_path=legacy)
+    data = json.loads(cursor.read_text(encoding="utf-8"))
+    assert set(data["hooks"]) == set(jchat.HOOK_FORMATS["cursor"])
+    assert data["hooks"]["stop"][0] == {"command": "audit.sh"} and len(data["hooks"]["stop"]) == 2
+    for event in jchat.HOOK_FORMATS["cursor"]:
+        assert [e["command"].endswith("hook --agent cursor --format cursor --steer") for e in data["hooks"][event]][-1]
+    assert json.loads(legacy.read_text(encoding="utf-8")) == {"mcpServers": {"jchat": {"command": "jchat"}}}
+    jchat.install_hooks("cursor", "cursor", remove=True, settings_path=cursor, legacy_path=legacy)
+    assert json.loads(cursor.read_text(encoding="utf-8"))["hooks"] == {"stop": [{"command": "audit.sh"}]}
+
+    copilot = tmp_path / "copilot" / "jchat.json"
+    jchat.install_hooks("copilot", "copilot", settings_path=copilot)
+    data = json.loads(copilot.read_text(encoding="utf-8"))
+    assert data["version"] == 1 and set(data["hooks"]) == set(jchat.HOOK_FORMATS["copilot"])
+    for event, (entry,) in data["hooks"].items():
+        assert entry["type"] == "command" and entry["bash"].endswith(f"--format copilot --steer --event {event}")
+    jchat.install_hooks("copilot", "copilot", remove=True, settings_path=copilot)
+    assert not copilot.exists()
+    copilot.write_text(json.dumps({"version": 1, "hooks": {"agentStop": [{"bash": "mine.sh"}]}}), encoding="utf-8")
+    jchat.install_hooks("copilot", "copilot", remove=True, settings_path=copilot)
+    assert copilot.exists()  # never deletes a file jchat did not write

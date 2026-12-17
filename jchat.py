@@ -49,16 +49,22 @@ AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit")
 LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches the model; installs remove the entry
-AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
-# In-turn pickup points per hook format, for steer-mode messages only. Claude Code feeds JSON
-# `additionalContext` from PostToolUse to the model after the tool returns, and a Stop `block` reason
-# makes the finishing turn continue. Antigravity runs PreInvocation before every model call
-# (`invocationNum` 0 = turn start, which stays a full turn-boundary pull). None cancels a running
-# tool or a model call.
-STEER_HOOK_EVENTS: dict[str, tuple[str, ...]] = {"text": ("PostToolUse", "Stop"), "agy": ("PreInvocation",)}
-SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
+# One delivery contract for every hook-capable harness: each hook event has a phase.
+#   turn: a turn boundary (session start, prompt submit): take everything queued;
+#   mid:  a safe point inside the turn (a tool has returned, or a later model call is about to run):
+#         take steer-mode messages only, as context for the next model call;
+#   end:  the turn is about to finish: take steer-mode messages only and continue the turn, once.
+# The hook format says how the harness wants the text back. No phase cancels a running tool or model call.
+# Antigravity runs PreInvocation before every model call; `invocationNum` 0 is the turn boundary.
+HOOK_FORMATS: dict[str, dict[str, str]] = {
+    "text": {"SessionStart": "turn", "UserPromptSubmit": "turn", "PostToolUse": "mid", "Stop": "end"},  # Claude Code
+    "agy": {"SessionStart": "turn", "PreInvocation": "mid"},
+    "cursor": {"sessionStart": "turn", "beforeSubmitPrompt": "turn", "postToolUse": "mid", "stop": "end"},
+    "copilot": {"sessionStart": "turn", "userPromptSubmitted": "turn", "postToolUse": "mid", "agentStop": "end"},
+}
+HOOK_FORMAT_OF = {"claude": "text", "agy": "agy", "cursor": "cursor", "copilot": "copilot"}
+SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor", "copilot")
 MCP_HARNESSES = ("claude", "agy", "cursor", "opencode", "codex")
 SESSION_MODES = ("hook", "wait", "mcp", "cli")
 SESSION_KEYS = ("session_id", "sessionId", "conversationId")  # hook stdin JSON: Claude, others, Antigravity
@@ -752,7 +758,9 @@ class BusStore:
             prev_meta = _session_meta(dict(prev)) if prev else {}
             new_meta = dict(meta) if meta is not None else dict(prev_meta)
             if "steer" not in new_meta and prev_meta.get("steer"):
-                new_meta["steer"] = prev_meta["steer"]  # observed once (mid-turn hook or channel); turn hooks omit it
+                new_meta["steer"] = prev_meta["steer"]  # join/MCP registrations say nothing about hooks
+            if not new_meta.get("steer"):
+                new_meta.pop("steer", None)  # a hook without in-turn steering clears an earlier claim
             eff_meta = json.dumps(new_meta)
             self._conn.execute(
                 """
@@ -1305,14 +1313,16 @@ def default_settings_path(harness: str) -> Path:
     if h == "opencode":
         return home / ".config" / "opencode" / "opencode.json"
     if h == "cursor":
-        return home / ".cursor" / "mcp.json"
+        return home / ".cursor" / "hooks.json"
+    if h == "copilot":
+        return Path(os.environ.get("COPILOT_HOME") or home / ".copilot") / "hooks" / "jchat.json"
     raise ValidationError(f"unsupported harness {harness!r}; expected {SUPPORTED_HARNESSES}")
 
 
 def _is_jchat_hook(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
-    if "jchat hook" in str(entry.get("command", "")):
+    if any("jchat hook" in str(entry.get(k, "")) for k in ("command", "bash")):
         return True
     inner = entry.get("hooks")
     return isinstance(inner, list) and any(
@@ -1334,9 +1344,16 @@ def install_hooks(
         raise ValidationError(f"unsupported harness {harness!r}; expected {SUPPORTED_HARNESSES}")
     validate_name(agent_id, "agent")
     target = Path(settings_path) if settings_path is not None else default_settings_path(h)
-    if h == "agy":
-        legacy = Path(legacy_path) if legacy_path is not None else Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
-        return _install_agy_hooks(agent_id, remove, target, legacy)
+    jchat_bin = shutil.which("jchat") or "jchat"
+    if h in ("agy", "cursor", "copilot"):
+        cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --format {HOOK_FORMAT_OF[h]} --steer"
+        if h == "agy":
+            legacy = Path(legacy_path) if legacy_path is not None else Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+            return _install_agy_hooks(cmd, remove, target, legacy)
+        if h == "copilot":
+            return _install_copilot_hooks(cmd, remove, target)
+        legacy = Path(legacy_path) if legacy_path is not None else Path.home() / ".cursor" / "mcp.json"
+        return _install_cursor_hooks(cmd, remove, target, legacy)
     if remove and not target.exists():
         return target
 
@@ -1356,15 +1373,15 @@ def install_hooks(
     if not isinstance(hooks_obj, dict):
         raise ValidationError(f"hooks field must be a JSON object in {target}")
 
-    jchat_bin = shutil.which("jchat") or "jchat"
-    steer_events = STEER_HOOK_EVENTS["text"] if h == "claude" else ()
-    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}" + (" --steer" if steer_events else "")
+    steer = h == "claude"  # the opencode entry predates steering and keeps turn-boundary events only
+    events = tuple(HOOK_FORMATS["text"]) if steer else ("SessionStart", "UserPromptSubmit")
+    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}" + (" --steer" if steer else "")
     hook_entry = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd}]}
 
-    for event in HOOK_EVENTS + steer_events + LEGACY_HOOK_EVENTS:
+    for event in tuple(HOOK_FORMATS["text"]) + LEGACY_HOOK_EVENTS:
         entries = hooks_obj.get(event)
         cleaned = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
-        if remove or event in LEGACY_HOOK_EVENTS:
+        if remove or event not in events:
             if cleaned:
                 hooks_obj[event] = cleaned
             else:
@@ -1401,8 +1418,8 @@ def _write_json_atomic(target: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _install_agy_hooks(agent_id: str, remove: bool, target: Path, legacy: Path) -> Path:
-    """Antigravity reads named hooks from `hooks.json` (flat handlers, `PreInvocation`), not from mcp_config.json."""
+def _load_json_config(target: Path) -> dict[str, Any]:
+    """Existing JSON object config (empty when absent), backed up before it is rewritten."""
     data: dict[str, Any] = {}
     if target.exists():
         raw = target.read_text(encoding="utf-8").strip()
@@ -1411,17 +1428,84 @@ def _install_agy_hooks(agent_id: str, remove: bool, target: Path, legacy: Path) 
             if not isinstance(data, dict):
                 raise ValidationError(f"existing config must be a JSON object: {target}")
         target.with_name(f"{target.name}.bak-{int(time.time())}").write_bytes(target.read_bytes())
+    return data
+
+
+def _strip_legacy_hooks(legacy: Path) -> None:
+    """Earlier versions wrote Claude-shaped hook entries into a harness's MCP file, where they are ignored.
+    Remove only those entries; the file's MCP servers, jchat's included, stay."""
+    if not legacy.exists():
+        return
+    try:
+        data = json.loads(legacy.read_text(encoding="utf-8") or "{}")
+    except ValueError:
+        return
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or not any(
+        isinstance(v, list) and any(_is_jchat_hook(e) for e in v) for v in hooks.values()
+    ):
+        return
+    data = _load_json_config(legacy)
+    for event, entries in list(hooks.items()):
+        if isinstance(entries, list):
+            kept = [e for e in entries if not _is_jchat_hook(e)]
+            if kept:
+                hooks[event] = kept
+            else:
+                hooks.pop(event)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    _write_json_atomic(legacy, data)
+
+
+def _install_agy_hooks(cmd: str, remove: bool, target: Path, legacy: Path) -> Path:
+    """Antigravity reads named hooks from `hooks.json` (flat handlers, `PreInvocation`), not from mcp_config.json."""
+    data = _load_json_config(target)
     if remove:
         data.pop("jchat", None)
     else:
-        jchat_bin = shutil.which("jchat") or "jchat"
-        cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --format agy --steer"
-        data["jchat"] = {ev: [{"type": "command", "command": cmd, "timeout": 10}] for ev in AGY_HOOK_EVENTS}
+        data["jchat"] = {ev: [{"type": "command", "command": cmd, "timeout": 10}] for ev in HOOK_FORMATS["agy"]}
     if not remove or target.exists():
         _write_json_atomic(target, data)
-    # earlier versions wrote Claude-shaped entries into the legacy file, where Antigravity ignores them
-    if legacy.exists():
-        install_hooks("claude", agent_id, remove=True, settings_path=legacy)
+    _strip_legacy_hooks(legacy)
+    return target
+
+
+def _install_cursor_hooks(cmd: str, remove: bool, target: Path, legacy: Path) -> Path:
+    """Cursor reads `{"version": 1, "hooks": {event: [{"command": ...}]}}` from ~/.cursor/hooks.json."""
+    data = _load_json_config(target)
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for event in HOOK_FORMATS["cursor"]:
+        entries = hooks.get(event)
+        kept = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
+        if not remove:
+            kept.append({"command": cmd, "timeout": 10})
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    data.setdefault("version", 1)
+    data["hooks"] = hooks
+    if not remove or target.exists():
+        _write_json_atomic(target, data)
+    _strip_legacy_hooks(legacy)
+    return target
+
+
+def _install_copilot_hooks(cmd: str, remove: bool, target: Path) -> Path:
+    """Copilot CLI loads every *.json in ~/.copilot/hooks/; jchat owns its own file there. Copilot's
+    camelCase events carry no event name in the payload, so each command names its event."""
+    if remove:
+        hooks = _load_json_config(target).get("hooks") if target.exists() else None
+        entries = [e for v in hooks.values() if isinstance(v, list) for e in v] if isinstance(hooks, dict) else []
+        if entries and all(_is_jchat_hook(e) for e in entries):
+            target.unlink()  # only a file jchat wrote; the backup stays beside it
+        return target
+    hooks = {ev: [{"type": "command", "bash": f"{cmd} --event {ev}", "timeoutSec": 10}] for ev in HOOK_FORMATS["copilot"]}
+    _load_json_config(target)  # back up whatever is there
+    _write_json_atomic(target, {"version": 1, "hooks": hooks})
     return target
 
 
@@ -1922,11 +2006,33 @@ def _print_sessions(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
         )
 
 
-def _steer_hook_output(event: str, text: str) -> dict[str, Any]:
-    """Claude Code hook JSON that reaches the model for an in-turn event (plain stdout does not)."""
-    if event == "Stop":
+def _hook_output(fmt: str, event: str, phase: str, text: str) -> dict[str, Any] | None:
+    """What the harness reads back from the hook. None: print the messages as plain text (Claude turn
+    boundaries, where plain stdout reaches the model). Formats that parse stdout strictly get `{}` when empty."""
+    if fmt == "agy":
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
+    if fmt == "cursor":
+        return ({"followup_message": text} if phase == "end" else {"additional_context": text}) if text else {}
+    if fmt == "copilot":
+        return ({"decision": "block", "reason": text} if phase == "end" else {"additionalContext": text}) if text else {}
+    if not text:
+        return None
+    if phase == "end":
         return {"decision": "block", "reason": text}
-    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    if phase == "mid":
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    return None
+
+
+def _foreign_harness(payload: dict[str, Any]) -> bool:
+    """Cursor also runs the hooks in ~/.claude/settings.json and marks its payloads with cursor_version."""
+    return "cursor_version" in payload
+
+
+def _stop_reentry(payload: dict[str, Any]) -> bool:
+    """The finishing turn already continued for a hook (Claude/Copilot flags, Cursor loop count)."""
+    loops = payload.get("loop_count")
+    return bool(payload.get("stop_hook_active") or payload.get("stopHookActive")) or (type(loops) is int and loops > 0)
 
 
 def _send_line(res: dict[str, Any]) -> str:
@@ -2056,7 +2162,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("hook", help="pull and acknowledge messages cleanly at a harness turn boundary")
     p.add_argument("agent_pos", nargs="?", default=None, metavar="agent")
     p.add_argument("--agent", default=None)
-    p.add_argument("--format", default="text", choices=("text", "agy"), help="agy: Antigravity injectSteps JSON")
+    p.add_argument("--format", default="text", choices=tuple(HOOK_FORMATS), help="hook output shape (text = Claude Code)")
+    p.add_argument("--event", default="", help="hook event name, for harnesses whose payload omits it")
     p.add_argument("--steer", action="store_true", help="the in-turn hooks are installed too: advertise steering from the first event")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--url", default=None)
@@ -2322,23 +2429,29 @@ def main(argv: list[str] | None = None) -> int:
             print(session_address(_agent_arg(args), sid))
             return 0
         if args.cmd == "hook":
+            fmt = args.format
             if _is_disabled():
-                if args.format == "agy":
+                if fmt != "text":
                     print("{}")
                 return 0
             role = _agent_arg(args)
             if args.limit <= 0:
                 raise ValidationError("limit must be positive")
             payload = _read_hook_payload()
-            event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
-            if args.format == "text" and event == "PreToolUse":
-                return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
-            steer_event = event if event in STEER_HOOK_EVENTS.get(args.format, ()) else ""
+            event = args.event or str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
+            if fmt == "text" and (event == "PreToolUse" or _foreign_harness(payload)):
+                # plain PreToolUse stdout is dropped (pulling would ack and lose the message); another
+                # harness running Claude's hooks would take Claude's inbox
+                return 0
+            phase = HOOK_FORMATS[fmt].get(event, "turn")
             inv = payload.get("invocationNum")
-            if steer_event == "PreInvocation" and not (type(inv) is int and inv > 0):
-                steer_event = ""  # first model call of the turn: the turn boundary takes everything
-            if steer_event == "Stop" and payload.get("stop_hook_active"):
+            if event == "PreInvocation" and not (type(inv) is int and inv > 0):
+                phase = "turn"  # first model call of the turn: the turn boundary takes everything
+            if phase == "end" and _stop_reentry(payload):
+                if fmt != "text":
+                    print("{}")
                 return 0  # this turn already continued once for a message: the rest waits for the next turn
+            steer_event = event if phase in ("mid", "end") else ""
             raw_sid = next((str(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
             sid = session_suffix(raw_sid)
             private = session_address(role, sid)  # own inbox first, then the shared role inbox
@@ -2346,8 +2459,8 @@ def main(argv: list[str] | None = None) -> int:
             hpid = _harness_pid()
             hstart = _proc_start_field(hpid)
             hmeta: dict[str, Any] = {"pid_start": hstart} if hstart else {}
-            if steer_event or args.steer:
-                hmeta["steer"] = "hook"  # this session runs the in-turn hooks (observed, or installed together)
+            # this session runs the in-turn hooks (observed, or installed together); "" clears a stale claim
+            hmeta["steer"] = "hook" if (steer_event or args.steer) else ""
             try:
                 _http_json(
                     target,
@@ -2366,16 +2479,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             if steer_event:
                 msgs = pull_inboxes(target, (private, role), args.limit, delivery="steer", steered_by=f"hook:{steer_event}")
-                text = "\n".join(wrap_untrusted(m) for m in msgs)
-                if args.format == "agy":
-                    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if msgs else {}))
-                elif msgs:
-                    print(json.dumps(_steer_hook_output(steer_event, text)))
-                return 0
-            msgs = pull_inboxes(target, (private, role), args.limit)
-            if args.format == "agy":
-                text = "\n".join(wrap_untrusted(m) for m in msgs)
-                print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if msgs else {}))
+            else:
+                msgs = pull_inboxes(target, (private, role), args.limit)
+            out = _hook_output(fmt, event, phase, "\n".join(wrap_untrusted(m) for m in msgs))
+            if out is not None:
+                if out or fmt != "text":
+                    print(json.dumps(out))
             elif msgs:
                 _print_msgs(msgs, as_json=args.json, raw=False)
             elif args.json:
