@@ -1,7 +1,7 @@
 # state
 
-Stamp: jchat@dev@4338255 · 2026-12-17
-Version: 0.3.2 (dev carries unreleased steer-first delivery; no version bump yet)
+Stamp: jchat@_temp_steer-040@5c24230 · 2026-12-17
+Version: 0.4.0 on the candidate branch (unreleased); PyPI and `main` at 0.3.2
 posture: active
 
 Overwritten each session. Where this file and git or a gate disagree, git and the gate win.
@@ -9,19 +9,22 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 ## Works (with evidence)
 
 - `jchat 0.3.2` released (`main` == tag `v0.3.2` == `5ed102e`; PyPI `0.3.2`).
-- Steer-first delivery on `dev` (`db24378`, `e8455db`, `4338255`): sends default to `delivery: steer` (CLI `send`/`reply`, MCP `send_message`), `--queue` / `delivery: "queue"` keeps turn-boundary delivery; every send is queued first, so the queue is the fallback. In-turn pickup at Claude `PostToolUse` (additionalContext) and `Stop` (block/reason, skipped on `stop_hook_active`), agy `PreInvocation` with `invocationNum > 0`, and blocked waiters. Receipts stay `queued` until consumed; steer pickups read as `steered:hook:<Event>`. Send response carries per-target route forecasts. Old DB rows migrate as `queue`. Per-harness capability table in `docs/spec.md`.
-- Review: non-writer `reviewer`, 2026-12-17: `ACCEPT` on `6c8d826..e8455db` (5 own mutants all caught), then `ACCEPT` on the nit fixes `e8455db..4338255`.
-- Real Claude Code e2e (isolated bus, `claude -p --model haiku`): tool execution -> `steered:hook:PostToolUse`, queue message untouched, token once in transcript; active reasoning -> `steered:hook:Stop`; SIGKILL mid-tool -> both messages still queued, no read receipt; idle -> queued, read after `--resume`. agy steering is unit-tested only.
-- 7-stack `artifacts/` control layer: `0` open items, `0` todos.
+- 0.4.0 candidate: one delivery contract for every harness (`docs/spec.md`, Delivery Contract). Hook events map to `turn` / `mid` / `end` phases (`HOOK_FORMATS`); `jchat hook --format text|agy|cursor|copilot` (`--event` for Copilot). `end` continues a turn once and never after a continuation or an abnormal finish. Waiters lease and mark `read` only after the reply is written to an open peer. Hook runs always state the steer flag. Dedup hits report the stored mode per target (`delivery`, `dedup: true`). Claude-format hooks run by Cursor (`cursor_version`) or Copilot (`COPILOT_HOOK_DEPTH`) are ignored. A daemon reply cut off mid-body (stop/restart polling) raises `UnreachableError`, not a raw `http.client` error.
+- Live e2e on real harness CLIs (isolated bus, project-level hooks, `JCHAT_DISABLED=1` for user-level hooks), 2026-12-17: matrix in `docs/spec.md`. Claude Code, agy 1.6.0 and Copilot CLI 1.0.128 deliver in tool-running and active turns, keep messages queued when killed, and deliver after an idle resume; Cursor CLI print mode delivers at `postToolUse` only (no `stop` / `beforeSubmitPrompt` events). `jchat wait`: read in about 0.04 s; a killed waiter leaves messages queued.
+- opencode 2.4.4: `/api/session/{id}/synthetic` accepts idempotent steer items without starting the agent (scratch session, via `opencode api`, no credential read); not wired (no session mapping, no model to verify, acceptance is not a read). opencode loads a config with a `hooks` key and drops it (`opencode debug config`), so `install-hooks opencode` is inert but harmless.
+- Claude Code channels: documented, not wired (per-launch opt-in, ignored under `-p`, org policy gate, no delivery acknowledgement).
+- Hook overhead: median 0.14 to 0.32 s per hook process under host load about 15 (most of it imports); in `docs/spec.md`.
+- 7-stack `artifacts/` control layer: `1` open decision, `0` todos.
 
 ## Broken or in flight
 
-- None. Known behaviour (reviewer minors): `meta.steer` is sticky per session, so a route can forecast `hook` after hooks were removed (message still queued, no loss); top-level send `delivery` echoes the request even on a dedup hit (per-target routes are accurate); each Claude tool call now runs one `jchat hook` process (~0.18 s).
+- 0.4.0 candidate awaits independent review and promotion to `dev`.
 
 ## Last gate results
 
-- `pytest -q tests/test_jchat.py`: `61 passed in 14.81s` (`4338255`); reviewer reproduced `61 passed`.
-- `python3 jchat.py doctor`: `DOCTOR: PASS (jchat 0.3.2)`.
+- `pytest -q tests/test_jchat.py`: `71 passed` on py3.15 and py3.14 (`jarness-test`). Before the `_http_json` fix, `test_stop_restart_preserves_queue_and_warns_version_mismatch` failed 2 of 24 full runs with `IncompleteRead`; the new test reproduced it red; after the fix that test passed 40 of 40 runs alone.
+- Mutation check (13 mutants on the contract code, full test file each): 13 killed.
+- `jchat doctor`: `DOCTOR: PASS (jchat 0.4.0)`, from source and from a freshly built `jchat-0.4.0-py3-none-any.whl` in a scratch venv.
 
 ## Environment
 
@@ -29,5 +32,4 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Next action
 
-- Release of steer-first delivery (version bump, `main`, tag, PyPI) is Hamm's call. Installed hosts need `jchat install-hooks claude` / `agy` rerun after upgrade to get the `--steer` hooks.
-- Follow-ups not wired: Cursor/Copilot hook steering, opencode HTTP `delivery: steer`, Claude MCP channels for idle wake.
+- Release 0.4.0 (`main`, tag, PyPI) and host-wide `install-hooks` are Hamm's call. Installed hosts need `jchat install-hooks claude` / `agy` rerun after upgrade (agy gains `Stop`); Cursor and Copilot are new installs.
