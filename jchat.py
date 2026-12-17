@@ -40,14 +40,22 @@ DEFAULT_STALE_SESSION_S = 3600.0
 DEFAULT_MAX_PER_SIDE = 3
 KINDS = ("notify", "verify", "claim", "ask", "status")
 PRIORITIES = ("normal", "urgent")
+# steer: also hand the message to the recipient's live session at its next safe in-turn point
+# (mid-turn hook, turn-end hook, channel push, blocked waiter); queue: turn boundary or explicit pull only.
+DELIVERIES = ("steer", "queue")
 REF_PREFIXES = ("git:", "gh:", "drive:", "file:", "https:")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit")
 LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches the model; installs remove the entry
 AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
+# In-turn pickup points per hook format, for steer-mode messages only. Claude Code feeds JSON
+# `additionalContext` from PostToolUse to the model after the tool returns, and a Stop `block` reason
+# makes the finishing turn continue; neither cancels a running tool or a model call.
+STEER_HOOK_EVENTS: dict[str, tuple[str, ...]] = {"text": ("PostToolUse", "Stop"), "agy": ()}
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
 MCP_HARNESSES = ("claude", "agy", "cursor", "opencode", "codex")
 SESSION_MODES = ("hook", "wait", "mcp", "cli")
@@ -67,7 +75,8 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_to TEXT NOT NULL DEFAULT '',
     created_ts REAL NOT NULL,
     expires_at REAL NOT NULL,
-    lease_until REAL NOT NULL DEFAULT 0.0
+    lease_until REAL NOT NULL DEFAULT 0.0,
+    delivery TEXT NOT NULL DEFAULT 'queue'
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pull
     ON messages(recipient, expires_at, lease_until, created_ts);
@@ -261,18 +270,22 @@ def _proc_parent_and_comm(pid: int) -> tuple[int, str] | None:
     return None
 
 
-def _session_pid_start(row_dict: dict[str, Any]) -> str:
+def _session_meta(row_dict: dict[str, Any]) -> dict[str, Any]:
     raw = row_dict.get("meta")
     if isinstance(raw, dict):
-        return str(raw.get("pid_start") or "")
+        return raw
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
-                return str(parsed.get("pid_start") or "")
+                return parsed
         except ValueError:
             pass
-    return ""
+    return {}
+
+
+def _session_pid_start(row_dict: dict[str, Any]) -> str:
+    return str(_session_meta(row_dict).get("pid_start") or "")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -371,6 +384,9 @@ class BusStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
+        if "delivery" not in cols:  # pre-0.4 database: rows queued before steering stay queue-only
+            self._conn.execute("ALTER TABLE messages ADD COLUMN delivery TEXT NOT NULL DEFAULT 'queue'")
         self._conn.commit()
         self._lock = threading.RLock()
         self._notify_cond = threading.Condition(self._lock)
@@ -447,8 +463,11 @@ class BusStore:
         reply_to: str = "",
         require_online: bool = False,
         require_alive: bool = False,
+        delivery: str = "steer",
     ) -> dict[str, Any]:
         validate_name(sender, "sender")
+        if delivery not in DELIVERIES:
+            raise ValidationError(f"invalid delivery {delivery!r}; expected {DELIVERIES}")
         if kind not in KINDS:
             raise ValidationError(f"invalid kind {kind!r}; expected {KINDS}")
         if priority not in PRIORITIES:
@@ -503,10 +522,11 @@ class BusStore:
                 self._conn.execute(
                     """
                     INSERT INTO messages
-                    (id, sender, recipient, kind, body, ref, priority, dedup_key, reply_to, created_ts, expires_at, lease_until)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0)
+                    (id, sender, recipient, kind, body, ref, priority, dedup_key, reply_to, created_ts, expires_at,
+                     lease_until, delivery)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?)
                     """,
-                    (msg_id, sender, target, kind, body, ref, priority, dedup_key, reply_to, now, now + ttl),
+                    (msg_id, sender, target, kind, body, ref, priority, dedup_key, reply_to, now, now + ttl, delivery),
                 )
                 self._record_receipt(msg_id, "queued", sender=sender, recipient=target, reply_to=reply_to)
                 ids.append(msg_id)
@@ -528,6 +548,7 @@ class BusStore:
                             self._record_receipt(oid, "evicted", f"cap_{self.max_per_side}")
                             evicted.append(oid)
             self._conn.commit()
+            routes = self._steer_routes(targets, delivery)
             self._notify_cond.notify_all()
             return {
                 "id": ids[0],
@@ -536,10 +557,34 @@ class BusStore:
                 "evicted": evicted,
                 "status": "queued",
                 "reason": "",
+                "delivery": delivery,
+                "steer": routes,
             }
 
+    def _steer_routes(self, targets: Sequence[str], delivery: str) -> list[dict[str, str]]:
+        """Expected route per target. Every message is queued first, so the queue is the fallback; a
+        steer route only says where the recipient's live session can pick it up before its next turn.
+        Receipts stay `queued` until a consumer actually takes the message."""
+        out: list[dict[str, str]] = []
+        rows = [dict(r) for r in self._conn.execute("SELECT * FROM sessions").fetchall()]
+        for target in targets:
+            if delivery == "queue":
+                out.append({"target": target, "route": "queue", "reason": "queue_requested"})
+                continue
+            if self._waiters.get(target, 0) > 0:
+                out.append({"target": target, "route": "wait", "reason": ""})
+                continue
+            live = [r for r in rows if target in (r["addr"], r["harness"]) and _session_alive(r)]
+            steer = sorted({str(_session_meta(r).get("steer") or "") for r in live} - {""})
+            if steer:
+                out.append({"target": target, "route": ",".join(steer), "reason": ""})
+            else:
+                out.append({"target": target, "route": "queue", "reason": "steer_unsupported" if live else "no_live_session"})
+        return out
+
     def _pull_unlocked(
-        self, agent: str, limit: int, priority: str | None, lease_s: float, ack: bool
+        self, agent: str, limit: int, priority: str | None, lease_s: float, ack: bool,
+        delivery: str | None = None, steered_by: str = "",
     ) -> list[dict[str, Any]]:
         now = time.time()
         self._purge_expired(now)
@@ -550,6 +595,9 @@ class BusStore:
         if priority is not None:
             sql += " AND priority = ?"
             params.append(priority)
+        if delivery is not None:
+            sql += " AND delivery = ?"
+            params.append(delivery)
         sql += " ORDER BY CASE priority WHEN 'urgent' THEN 0 ELSE 1 END, created_ts ASC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
@@ -558,17 +606,18 @@ class BusStore:
             return []
         msg_ids = [m["id"] for m in msgs]
         placeholders = ",".join("?" for _ in msg_ids)
+        reason = f"steered:{steered_by}" if steered_by else ""
         if ack:
             self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", msg_ids)
             for mid in msg_ids:
-                self._record_receipt(mid, "read")
+                self._record_receipt(mid, "read", reason)
         else:
             self._conn.execute(
                 f"UPDATE messages SET lease_until = ? WHERE id IN ({placeholders})",
                 [now + lease_s, *msg_ids],
             )
             for mid in msg_ids:
-                self._record_receipt(mid, "delivered")
+                self._record_receipt(mid, "delivered", reason)
         self._conn.commit()
         return msgs
 
@@ -580,6 +629,8 @@ class BusStore:
         priority: str | None = None,
         lease_s: float = DEFAULT_LEASE_S,
         ack: bool = False,
+        delivery: str | None = None,
+        steered_by: str = "",
     ) -> list[dict[str, Any]]:
         validate_name(agent, "agent")
         if limit <= 0:
@@ -588,8 +639,12 @@ class BusStore:
             raise ValidationError("lease_s must be positive")
         if priority is not None and priority not in PRIORITIES:
             raise ValidationError(f"invalid priority {priority!r}; expected {PRIORITIES}")
+        if delivery is not None and delivery not in DELIVERIES:
+            raise ValidationError(f"invalid delivery {delivery!r}; expected {DELIVERIES}")
+        if steered_by and not STEER_LABEL_RE.match(steered_by):
+            raise ValidationError("invalid steered_by label")
         with self._lock:
-            return self._pull_unlocked(agent, limit, priority, lease_s, ack)
+            return self._pull_unlocked(agent, limit, priority, lease_s, ack, delivery, steered_by)
 
     def wait_for(
         self,
@@ -688,7 +743,11 @@ class BusStore:
             eff_title = title or (prev["title"] if prev else "")
             eff_cfg = config_dir or (prev["config_dir"] if prev else "")
             eff_pid = pid_int if pid_int > 0 else (prev["pid"] if prev else 0)
-            eff_meta = json.dumps(meta if meta is not None else (json.loads(prev["meta"]) if prev else {}))
+            prev_meta = _session_meta(dict(prev)) if prev else {}
+            new_meta = dict(meta) if meta is not None else dict(prev_meta)
+            if "steer" not in new_meta and prev_meta.get("steer"):
+                new_meta["steer"] = prev_meta["steer"]  # observed once (mid-turn hook or channel); turn hooks omit it
+            eff_meta = json.dumps(new_meta)
             self._conn.execute(
                 """
                 INSERT INTO sessions
@@ -924,6 +983,7 @@ class LocalBus:
                             reply_to=str(data.get("reply_to") or ""),
                             require_online=bool(data.get("require_online", False)),
                             require_alive=bool(data.get("require_alive", False)),
+                            delivery=str(data.get("delivery") or "steer"),
                         )
                         self._reply(200, res)
                     elif parsed.path == "/pull":
@@ -940,6 +1000,8 @@ class LocalBus:
                             priority=data.get("priority"),
                             lease_s=lease_s,
                             ack=bool(data.get("ack", False)),
+                            delivery=data.get("delivery"),
+                            steered_by=str(data.get("steered_by") or ""),
                         )
                         self._reply(200, {"messages": msgs})
                     elif parsed.path == "/ack":
@@ -1155,19 +1217,27 @@ def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, An
     raise JChatError(f"daemon pid {pid} did not stop within {timeout}s")
 
 
-def pull_inboxes(target: str, addrs: Sequence[str], limit: int) -> list[dict[str, Any]]:
+def pull_inboxes(
+    target: str, addrs: Sequence[str], limit: int, *, delivery: str | None = None, steered_by: str = ""
+) -> list[dict[str, Any]]:
     """Pull and ack up to `limit` messages in total, in `addrs` order (own inbox before role inbox).
-    If a later pull fails after an earlier one acked messages, return those instead of losing them."""
+    If a later pull fails after an earlier one acked messages, return those instead of losing them.
+    `delivery="steer"` takes only steer-mode messages (mid-turn pickup); queue-mode ones stay for the turn boundary."""
     if limit <= 0:
         raise ValidationError("limit must be positive")
     for addr in addrs:
         validate_name(addr, "agent")
+    req: dict[str, Any] = {"ack": True}
+    if delivery is not None:
+        req["delivery"] = delivery
+    if steered_by:
+        req["steered_by"] = steered_by
     msgs: list[dict[str, Any]] = []
     for addr in dict.fromkeys(addrs):
         if len(msgs) >= limit:
             break
         try:
-            msgs += _http_json(target, "/pull", {"agent": addr, "limit": limit - len(msgs), "ack": True}).get("messages", [])
+            msgs += _http_json(target, "/pull", {**req, "agent": addr, "limit": limit - len(msgs)}).get("messages", [])
         except JChatError:
             if not msgs:
                 raise
@@ -1284,7 +1354,8 @@ def install_hooks(
     hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}"
     hook_entry = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd}]}
 
-    for event in HOOK_EVENTS + LEGACY_HOOK_EVENTS:
+    steer_events = STEER_HOOK_EVENTS["text"] if h == "claude" else ()
+    for event in HOOK_EVENTS + steer_events + LEGACY_HOOK_EVENTS:
         entries = hooks_obj.get(event)
         cleaned = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
         if remove or event in LEGACY_HOOK_EVENTS:
@@ -1516,6 +1587,11 @@ _MCP_TOOLS: list[dict[str, Any]] = [
                 "priority": {"type": "string", "enum": list(PRIORITIES), "default": "normal"},
                 "dedup_key": {"type": "string", "default": ""},
                 "reply_to": {"type": "string", "default": ""},
+                "delivery": {
+                    "type": "string", "enum": list(DELIVERIES), "default": "steer",
+                    "description": "steer: also reach the recipient's live session at its next safe in-turn point; "
+                    "queue: only at its next turn or pull. Either way the message is queued first.",
+                },
             },
             "required": ["recipient", "body"],
         },
@@ -1646,6 +1722,7 @@ def run_mcp_server(
                     "priority": str(args.get("priority") or "normal"),
                     "dedup_key": str(args.get("dedup_key") or ""),
                     "reply_to": str(args.get("reply_to") or ""),
+                    "delivery": str(args.get("delivery") or "steer"),
                 },
             )
             return _tool_result(json.dumps(sent, indent=2))
@@ -1839,6 +1916,21 @@ def _print_sessions(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
         )
 
 
+def _steer_hook_output(event: str, text: str) -> dict[str, Any]:
+    """Claude Code hook JSON that reaches the model for an in-turn event (plain stdout does not)."""
+    if event == "Stop":
+        return {"decision": "block", "reason": text}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+
+def _send_line(res: dict[str, Any]) -> str:
+    routes = " ".join(
+        f"{r['target']}={r['route']}" + (f"({r['reason']})" if r.get("reason") else "") for r in res.get("steer") or []
+    )
+    line = f"{res['id']} -> {','.join(res['delivered_to'])} ({res['status']})"
+    return f"{line} via {routes}" if routes else line
+
+
 def _agent_arg(args: argparse.Namespace) -> str:
     agent = getattr(args, "agent", None) or getattr(args, "agent_pos", None) or os.environ.get("JCHAT_AGENT")
     if not agent:
@@ -1869,6 +1961,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reply-to", default="")
     p.add_argument("--require-online", action="store_true")
     p.add_argument("--require-alive", action="store_true")
+    p.add_argument("--queue", action="store_true", help="queue only: no in-turn steering, deliver at the next turn or pull")
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
@@ -2148,15 +2241,16 @@ def main(argv: list[str] | None = None) -> int:
                     "reply_to": args.reply_to,
                     "require_online": args.require_online,
                     "require_alive": args.require_alive,
+                    "delivery": "queue" if args.queue else "steer",
                 },
             )
-            print(json.dumps(res) if args.json else f"{res['id']} -> {','.join(res['delivered_to'])} ({res['status']})")
+            print(json.dumps(res) if args.json else _send_line(res))
             return 0
         if args.cmd == "reply":
             body = sys.stdin.read() if args.body == "-" else args.body
             target = ensure_running(args.url, state_dir=sdir)
             res = _reply_via_bus(target, args.target, body, sender=args.sender, ref=args.ref)
-            print(json.dumps(res) if args.json else f"{res['id']} -> {','.join(res['delivered_to'])} ({res['status']})")
+            print(json.dumps(res) if args.json else _send_line(res))
             return 0
         if args.cmd == "wait":
             addr = _agent_arg(args)
@@ -2229,14 +2323,21 @@ def main(argv: list[str] | None = None) -> int:
             if args.limit <= 0:
                 raise ValidationError("limit must be positive")
             payload = _read_hook_payload()
-            if args.format == "text" and (payload.get("hook_event_name") or payload.get("hookEventName")) == "PreToolUse":
+            event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
+            if args.format == "text" and event == "PreToolUse":
                 return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
+            steer_event = event if event in STEER_HOOK_EVENTS.get(args.format, ()) else ""
+            if steer_event == "Stop" and payload.get("stop_hook_active"):
+                return 0  # this turn already continued once for a message: the rest waits for the next turn
             raw_sid = next((str(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
             sid = session_suffix(raw_sid)
             private = session_address(role, sid)  # own inbox first, then the shared role inbox
             target = ensure_running(args.url, state_dir=sdir)
             hpid = _harness_pid()
             hstart = _proc_start_field(hpid)
+            hmeta: dict[str, Any] = {"pid_start": hstart} if hstart else {}
+            if steer_event:
+                hmeta["steer"] = "hook"  # observed: this session runs the in-turn hook
             try:
                 _http_json(
                     target,
@@ -2248,11 +2349,16 @@ def main(argv: list[str] | None = None) -> int:
                         "cwd": str(payload.get("cwd") or os.getcwd()),
                         "pid": hpid,
                         "wake_mode": "hook",
-                        "meta": {"pid_start": hstart} if hstart else {},
+                        "meta": hmeta,
                     },
                 )
             except JChatError:
                 pass
+            if steer_event:
+                msgs = pull_inboxes(target, (private, role), args.limit, delivery="steer", steered_by=f"hook:{steer_event}")
+                if msgs:
+                    print(json.dumps(_steer_hook_output(steer_event, "\n".join(wrap_untrusted(m) for m in msgs))))
+                return 0
             msgs = pull_inboxes(target, (private, role), args.limit)
             if args.format == "agy":
                 text = "\n".join(wrap_untrusted(m) for m in msgs)
