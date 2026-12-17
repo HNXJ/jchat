@@ -416,7 +416,7 @@ def test_install_hooks_agy_writes_native_hooks_json(tmp_path: Path) -> None:
     for event in ("SessionStart", "PreInvocation"):
         (handler,) = data["jchat"][event]  # idempotent: exactly one, flat (no matcher wrapper)
         assert handler["type"] == "command"
-        assert handler["command"].endswith("hook --agent agy --format agy")
+        assert handler["command"].endswith("hook --agent agy --format agy --steer")
         assert "matcher" not in handler and "hooks" not in handler
     old = json.loads(legacy.read_text(encoding="utf-8"))
     assert old == {"keep": 1}  # the ignored Claude-shaped entries are removed from the legacy file
@@ -1309,17 +1309,44 @@ def test_steer_to_unsupported_and_terminated_recipients_falls_back_to_queue(tmp_
         assert st.pull("claude.cccccccc", ack=True) == []
 
 
-def test_agy_hook_has_no_steer_events_and_keeps_pulling_everything(
+def test_installed_claude_hooks_advertise_steering_from_the_first_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    settings = tmp_path / "settings.json"
+    jchat.install_hooks("claude", "claude", settings_path=settings)
+    hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    cmds = {ev: hooks[ev][0]["hooks"][0]["command"] for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")}
+    assert all(c.endswith(" hook --agent claude --steer") for c in cmds.values())
     with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
-        bus.store.send("claude", "claude", "steer msg")
-        bus.store.send("claude", "claude", "queue msg", delivery="queue")
-        out = json.loads(_run_hook(monkeypatch, capsys, bus.url, tmp_path,
-                                   {"conversationId": SID_A, "hookEventName": "PreInvocation"}, "--format", "agy"))
-        text = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "steer msg" in text and "queue msg" in text
-        assert "steer" not in json.loads(bus.store.get_session("claude.aaaaaaaa")["meta"])
+        _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": SID_A, "hook_event_name": "SessionStart"}, "--steer")
+        assert _routes(bus.store.send("agy", "claude.aaaaaaaa", "x")) == {"claude.aaaaaaaa": ("hook", "")}
+        # without the flag (older install) a turn hook does not claim steering
+        _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": "bbbbbbbb-1", "hook_event_name": "SessionStart"})
+        assert _routes(bus.store.send("agy", "claude.bbbbbbbb", "x")) == {"claude.bbbbbbbb": ("queue", "steer_unsupported")}
+
+
+def test_agy_preinvocation_steers_mid_turn_and_takes_everything_at_turn_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Antigravity runs PreInvocation before every model call; invocationNum 0 is the turn boundary."""
+    def agy(inv: object) -> dict:
+        payload = {"conversationId": SID_A, "hookEventName": "PreInvocation", "invocationNum": inv}
+        return json.loads(_run_hook(monkeypatch, capsys, bus.url, tmp_path, payload, "--format", "agy"))
+
+    def text(out: dict) -> str:
+        return out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        st = bus.store
+        s1 = st.send("claude", "claude", "steer msg")["id"]
+        q1 = st.send("claude", "claude", "queue msg", delivery="queue")["id"]
+        mid = text(agy(3))  # mid-turn, after tool results: steer only, exact strict shape
+        assert "steer msg" in mid and "queue msg" not in mid and st.receipt(s1)["reason"] == "steered:hook:PreInvocation"
+        assert agy(4) == {}  # nothing twice; strict protojson gets an empty object, never extra keys
+        assert json.loads(st.get_session("claude.aaaaaaaa")["meta"])["steer"] == "hook"
+        assert "queue msg" in text(agy(0)) and st.receipt(q1)["reason"] == ""  # turn start takes the queue
+        st.send("claude", "claude", "both")
+        assert "both" in text(agy("x"))  # malformed invocationNum: treated as turn start, never a crash
 
 
 def test_pre_steering_database_migrates_and_old_rows_stay_queue_only(tmp_path: Path) -> None:

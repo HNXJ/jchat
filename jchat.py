@@ -54,8 +54,10 @@ LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches th
 AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation")
 # In-turn pickup points per hook format, for steer-mode messages only. Claude Code feeds JSON
 # `additionalContext` from PostToolUse to the model after the tool returns, and a Stop `block` reason
-# makes the finishing turn continue; neither cancels a running tool or a model call.
-STEER_HOOK_EVENTS: dict[str, tuple[str, ...]] = {"text": ("PostToolUse", "Stop"), "agy": ()}
+# makes the finishing turn continue. Antigravity runs PreInvocation before every model call
+# (`invocationNum` 0 = turn start, which stays a full turn-boundary pull). None cancels a running
+# tool or a model call.
+STEER_HOOK_EVENTS: dict[str, tuple[str, ...]] = {"text": ("PostToolUse", "Stop"), "agy": ("PreInvocation",)}
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor")
 MCP_HARNESSES = ("claude", "agy", "cursor", "opencode", "codex")
 SESSION_MODES = ("hook", "wait", "mcp", "cli")
@@ -1351,10 +1353,10 @@ def install_hooks(
         raise ValidationError(f"hooks field must be a JSON object in {target}")
 
     jchat_bin = shutil.which("jchat") or "jchat"
-    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}"
+    steer_events = STEER_HOOK_EVENTS["text"] if h == "claude" else ()
+    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}" + (" --steer" if steer_events else "")
     hook_entry = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd}]}
 
-    steer_events = STEER_HOOK_EVENTS["text"] if h == "claude" else ()
     for event in HOOK_EVENTS + steer_events + LEGACY_HOOK_EVENTS:
         entries = hooks_obj.get(event)
         cleaned = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
@@ -1409,7 +1411,7 @@ def _install_agy_hooks(agent_id: str, remove: bool, target: Path, legacy: Path) 
         data.pop("jchat", None)
     else:
         jchat_bin = shutil.which("jchat") or "jchat"
-        cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --format agy"
+        cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --format agy --steer"
         data["jchat"] = {ev: [{"type": "command", "command": cmd, "timeout": 10}] for ev in AGY_HOOK_EVENTS}
     if not remove or target.exists():
         _write_json_atomic(target, data)
@@ -2051,6 +2053,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("agent_pos", nargs="?", default=None, metavar="agent")
     p.add_argument("--agent", default=None)
     p.add_argument("--format", default="text", choices=("text", "agy"), help="agy: Antigravity injectSteps JSON")
+    p.add_argument("--steer", action="store_true", help="the in-turn hooks are installed too: advertise steering from the first event")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
@@ -2327,6 +2330,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.format == "text" and event == "PreToolUse":
                 return 0  # the harness drops plain PreToolUse stdout: pulling here would ack and lose the message
             steer_event = event if event in STEER_HOOK_EVENTS.get(args.format, ()) else ""
+            inv = payload.get("invocationNum")
+            if steer_event == "PreInvocation" and not (isinstance(inv, int) and inv > 0):
+                steer_event = ""  # first model call of the turn: the turn boundary takes everything
             if steer_event == "Stop" and payload.get("stop_hook_active"):
                 return 0  # this turn already continued once for a message: the rest waits for the next turn
             raw_sid = next((str(payload[k]) for k in SESSION_KEYS if payload.get(k)), "")
@@ -2336,8 +2342,8 @@ def main(argv: list[str] | None = None) -> int:
             hpid = _harness_pid()
             hstart = _proc_start_field(hpid)
             hmeta: dict[str, Any] = {"pid_start": hstart} if hstart else {}
-            if steer_event:
-                hmeta["steer"] = "hook"  # observed: this session runs the in-turn hook
+            if steer_event or args.steer:
+                hmeta["steer"] = "hook"  # this session runs the in-turn hooks (observed, or installed together)
             try:
                 _http_json(
                     target,
@@ -2356,8 +2362,11 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             if steer_event:
                 msgs = pull_inboxes(target, (private, role), args.limit, delivery="steer", steered_by=f"hook:{steer_event}")
-                if msgs:
-                    print(json.dumps(_steer_hook_output(steer_event, "\n".join(wrap_untrusted(m) for m in msgs))))
+                text = "\n".join(wrap_untrusted(m) for m in msgs)
+                if args.format == "agy":
+                    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if msgs else {}))
+                elif msgs:
+                    print(json.dumps(_steer_hook_output(steer_event, text)))
                 return 0
             msgs = pull_inboxes(target, (private, role), args.limit)
             if args.format == "agy":
