@@ -1559,6 +1559,14 @@ def test_claude_hooks_run_by_cursor_leave_claudes_inbox_alone(
         assert _run_hook(monkeypatch, capsys, bus.url, tmp_path, payload) == ""
         assert bus.store.receipt(mid)["status"] == "queued"
         assert bus.store.get_session("claude.aaaaaaaa") is None
+        # Copilot CLI runs a repository's .claude/settings.json hooks with Claude's field names; it marks the
+        # hook process with COPILOT_HOOK_DEPTH
+        monkeypatch.setenv("COPILOT_HOOK_DEPTH", "1")
+        payload = {"session_id": SID_A, "hook_event_name": "UserPromptSubmit"}
+        assert _run_hook(monkeypatch, capsys, bus.url, tmp_path, payload) == ""
+        assert bus.store.receipt(mid)["status"] == "queued" and bus.store.get_session("claude.aaaaaaaa") is None
+        monkeypatch.delenv("COPILOT_HOOK_DEPTH")
+        assert "for claude only" in _run_hook(monkeypatch, capsys, bus.url, tmp_path, payload)  # positive control
 
 
 def test_install_hooks_cursor_and_copilot(tmp_path: Path) -> None:

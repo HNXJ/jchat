@@ -2083,8 +2083,9 @@ def _hook_output(fmt: str, event: str, phase: str, text: str) -> dict[str, Any] 
 
 
 def _foreign_harness(payload: dict[str, Any]) -> bool:
-    """Cursor also runs the hooks in ~/.claude/settings.json and marks its payloads with cursor_version."""
-    return "cursor_version" in payload
+    """Another harness runs Claude's hooks: Cursor reads ~/.claude/settings.json and marks its payloads with
+    cursor_version; Copilot CLI reads a repository's .claude/settings.json and sets COPILOT_HOOK_DEPTH."""
+    return "cursor_version" in payload or "COPILOT_HOOK_DEPTH" in os.environ
 
 
 def _stop_reentry(payload: dict[str, Any]) -> bool:
