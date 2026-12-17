@@ -66,6 +66,9 @@ HOOK_FORMATS: dict[str, dict[str, str]] = {
     "cursor": {"sessionStart": "turn", "beforeSubmitPrompt": "turn", "postToolUse": "mid", "stop": "end"},
     "copilot": {"sessionStart": "turn", "userPromptSubmitted": "turn", "postToolUse": "mid", "agentStop": "end"},
 }
+# Cursor drops hook additional_context over 10,000 chars and Claude Code caps hook output there too; a message
+# renders to at most about 1,800 chars, so a hook run takes at most 5 and leaves the rest for the next hook point.
+HOOK_MAX_MESSAGES = 5
 HOOK_FORMAT_OF = {"claude": "text", "agy": "agy", "cursor": "cursor", "copilot": "copilot"}
 SUPPORTED_HARNESSES = ("claude", "agy", "opencode", "cursor", "copilot")
 MCP_HARNESSES = ("claude", "agy", "cursor", "opencode", "codex")
@@ -2543,10 +2546,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except JChatError:
                 pass
+            limit = min(args.limit, HOOK_MAX_MESSAGES)
             if steer_event:
-                msgs = pull_inboxes(target, (private, role), args.limit, delivery="steer", steered_by=f"hook:{steer_event}")
+                msgs = pull_inboxes(target, (private, role), limit, delivery="steer", steered_by=f"hook:{steer_event}")
             else:
-                msgs = pull_inboxes(target, (private, role), args.limit)
+                msgs = pull_inboxes(target, (private, role), limit)
             out = _hook_output(fmt, event, phase, "\n".join(wrap_untrusted(m) for m in msgs))
             if out is not None:
                 if out or fmt != "text":

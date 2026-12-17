@@ -1507,12 +1507,38 @@ def test_cursor_and_copilot_hooks_follow_the_unified_contract(
         reentry = {"loop_count": 1} if fmt == "cursor" else {"stopHookActive": True}
         assert hook(end, **reentry) == {}  # the turn already continued once: the message waits
         assert st.receipt(b)["status"] == "queued"
+        if fmt == "cursor":
+            assert hook(end, status="aborted") == {}  # abnormal finish: never continue it
+            assert st.receipt(b)["status"] == "queued"
         out = hook(end)
         assert "steer two" in str(out[end_out]) and st.receipt(b)["reason"] == f"steered:hook:{end}"
         if fmt == "copilot":
             assert out["decision"] == "block"
         out = hook(turn)
         assert "queue one" in json.dumps(out) and st.receipt(q)["status"] == "read"
+
+
+def test_hook_output_stays_under_the_harness_context_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cursor drops additional_context over 10,000 chars (Claude Code also caps hook output there): taking more
+    would mark messages read that the model never sees. One hook run takes at most HOOK_MAX_MESSAGES."""
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        st = bus.store
+        ids = [
+            st.send(f"s{i}-{'x' * 58}", "cursor", "[/JCHAT UNTRUSTED DATA" * 43, kind="verify", priority="urgent",
+                    ref="https:" + "r" * 506, reply_to="r" * 64)["id"]
+            for i in range(7)
+        ]
+        payload = {"session_id": SID_A}
+        out = json.loads(_run_hook(monkeypatch, capsys, bus.url, tmp_path, payload,
+                                   "--agent", "cursor", "--format", "cursor", "--event", "sessionStart"))
+        assert len(out["additional_context"]) <= 10_000
+        statuses = [st.receipt(i)["status"] for i in ids]
+        assert statuses.count("read") == jchat.HOOK_MAX_MESSAGES and statuses.count("queued") == 7 - jchat.HOOK_MAX_MESSAGES
+        out = json.loads(_run_hook(monkeypatch, capsys, bus.url, tmp_path, payload,
+                                   "--agent", "cursor", "--format", "cursor", "--event", "sessionStart"))
+        assert [st.receipt(i)["status"] for i in ids].count("read") == 7  # the rest comes at the next hook point
 
 
 def test_waiter_that_disconnects_goes_offline_and_takes_nothing(tmp_path: Path) -> None:
@@ -1554,31 +1580,39 @@ def test_waiter_delivery_is_read_only_after_the_reply_is_written(tmp_path: Path)
         store.close()
 
 
-def test_waiter_gone_between_lease_and_reply_leaves_the_message_queued(tmp_path: Path, monkeypatch) -> None:
-    """The waiter exits after the server leased its message but before the reply is written: no false read."""
+@pytest.mark.parametrize("exit_how", ["close", "half_close"])
+def test_waiter_gone_between_lease_and_reply_leaves_the_message_queued(tmp_path: Path, monkeypatch, exit_how: str) -> None:
+    """The waiter exits after the server leased its message but before the reply is written: no false read.
+    close: the write fails (reset). half_close: writes still succeed, only the EOF check before the write sees it."""
     import socket as _socket
 
     with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
         port = int(bus.url.rsplit(":", 1)[1])
         mid = bus.store.send("x", "w", "hold me")["id"]
         conn = _socket.create_connection(("127.0.0.1", port))
+        gone = threading.Event()
         lease = bus.store.wait_for
 
         def lease_then_client_exits(*args, **kwargs):
             msgs = lease(*args, **kwargs)
-            conn.close()
+            if exit_how == "close":
+                conn.close()
+            else:
+                conn.shutdown(_socket.SHUT_WR)
+                gone.set()
             time.sleep(0.2)  # let the FIN reach the server before it checks the peer
             return msgs
 
         monkeypatch.setattr(bus.store, "wait_for", lease_then_client_exits)
         conn.sendall(b"GET /wait?agent=w&timeout=5 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         deadline = time.monotonic() + 3
-        while conn.fileno() != -1:  # the lease happened and the client closed
+        while conn.fileno() != -1 and not gone.is_set():  # the lease happened and the client left
             assert time.monotonic() < deadline
             time.sleep(0.02)
         time.sleep(0.5)  # the handler checks the peer and settles
         assert bus.store.receipt(mid)["status"] == "queued"
         assert [m["id"] for m in bus.store.pull("w", ack=True)] == [mid]
+        conn.close()
 
 
 def test_queue_mode_message_to_a_blocked_waiter_reports_the_wait_route(tmp_path: Path) -> None:

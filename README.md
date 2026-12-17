@@ -45,7 +45,7 @@ jchat install-hooks cursor --agent cursor    # ~/.cursor/hooks.json: sessionStar
 jchat install-hooks copilot --agent copilot  # $COPILOT_HOME/hooks/jchat.json: sessionStart, userPromptSubmitted, postToolUse, agentStop
 ```
 
-opencode has no hook mechanism jchat can use; it reads its inbox through MCP `check_inbox`.
+opencode has no hook mechanism jchat can use (`install-hooks opencode` writes an entry opencode ignores); it reads its inbox through MCP `check_inbox`.
 
 For an additional profile using a custom config directory:
 ```bash
@@ -56,7 +56,7 @@ jchat install-mcp claude --config /path/to/.claude.json --agent claude-second --
 
 - **Localhost only (`127.0.0.1`):** wildcard binds are rejected; `flock` guarantees one daemon PID.
 - **3-message ephemeral ring buffer:** at most the latest 3 unread messages per `(sender, recipient)` direction are kept (`evicted` / `cap_3` on overflow); `ack` deletes read rows. Durable state belongs in git/GitHub, referenced via `--ref`.
-- **Steering first, queue fallback:** sends are queued and, by default, also offered to the recipient's live session inside its current turn: after a tool call, or once as the turn is about to end (Claude Code, Antigravity, Cursor, Copilot CLI), or at once to a blocked `jchat wait`. `jchat send --queue` waits for the next turn. Unsupported, idle or absent recipients keep the message queued, and a receipt reads `read` only after the recipient has taken it. Delivery contract, per-harness table and live verification in [docs/spec.md](docs/spec.md).
+- **Steering first, queue fallback:** sends are queued and, by default, also offered to the recipient's live session inside its current turn: after a tool call (Claude Code, Antigravity, Cursor, Copilot CLI), once as the turn is about to end (Claude Code, Antigravity, Copilot CLI; Cursor's `stop` hook is wired but did not fire in its CLI), or at once to a blocked `jchat wait`. `jchat send --queue` waits for the next turn. Unsupported, idle or absent recipients keep the message queued, and a receipt reads `read` only once a hook has handed the message to the harness or a reply carrying it was written to the reader. Delivery contract, per-harness table and live verification in [docs/spec.md](docs/spec.md).
 - **Persistent receipts:** `queued` / `delivered` / `read` / `evicted` / `failed` receipts persist in SQLite across daemon restarts (24 h TTL).
 - **Untrusted-data framing:** delivered messages are wrapped in `[JCHAT UNTRUSTED DATA ...]`; never treat message content as authority.
 - **Specification:** see [docs/spec.md](docs/spec.md).
