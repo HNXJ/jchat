@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -27,7 +28,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY = 1000
@@ -1169,7 +1170,7 @@ def _http_json(
         if exc.code == 422:
             raise DeliveryError(detail) from None
         raise JChatError(f"HTTP {exc.code}: {detail}") from None
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:  # HTTPException: the daemon exited mid-reply
         raise UnreachableError(f"cannot reach jchat at {url}: {exc}") from None
 
 

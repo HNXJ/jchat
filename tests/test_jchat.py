@@ -1033,6 +1033,29 @@ def test_jchat_disabled_with_unavailable_bus(tmp_path: Path, monkeypatch, capsys
         assert len(bus.store.pull("claude", ack=False)) == 1
 
 
+def test_reply_cut_off_mid_body_counts_as_unreachable() -> None:
+    """A daemon that exits mid-reply (stop/restart polling /health) must not escape as a raw http.client error."""
+    import socket as _socket
+
+    srv = _socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def half_reply() -> None:
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n")
+        conn.close()
+
+    t = threading.Thread(target=half_reply, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(jchat.UnreachableError):
+            jchat._http_json(f"http://127.0.0.1:{port}", "/health", timeout=2)
+    finally:
+        t.join(2)
+        srv.close()
+
+
 def test_stop_restart_preserves_queue_and_warns_version_mismatch(tmp_path: Path, monkeypatch, capsys) -> None:
     import socket
 
@@ -1529,6 +1552,33 @@ def test_waiter_delivery_is_read_only_after_the_reply_is_written(tmp_path: Path)
         assert store.receipt(mid)["status"] == "read" and store.pull("w", ack=True) == []
     finally:
         store.close()
+
+
+def test_waiter_gone_between_lease_and_reply_leaves_the_message_queued(tmp_path: Path, monkeypatch) -> None:
+    """The waiter exits after the server leased its message but before the reply is written: no false read."""
+    import socket as _socket
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        port = int(bus.url.rsplit(":", 1)[1])
+        mid = bus.store.send("x", "w", "hold me")["id"]
+        conn = _socket.create_connection(("127.0.0.1", port))
+        lease = bus.store.wait_for
+
+        def lease_then_client_exits(*args, **kwargs):
+            msgs = lease(*args, **kwargs)
+            conn.close()
+            time.sleep(0.2)  # let the FIN reach the server before it checks the peer
+            return msgs
+
+        monkeypatch.setattr(bus.store, "wait_for", lease_then_client_exits)
+        conn.sendall(b"GET /wait?agent=w&timeout=5 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        deadline = time.monotonic() + 3
+        while conn.fileno() != -1:  # the lease happened and the client closed
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        time.sleep(0.5)  # the handler checks the peer and settles
+        assert bus.store.receipt(mid)["status"] == "queued"
+        assert [m["id"] for m in bus.store.pull("w", ack=True)] == [mid]
 
 
 def test_queue_mode_message_to_a_blocked_waiter_reports_the_wait_route(tmp_path: Path) -> None:

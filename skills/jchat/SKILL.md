@@ -1,6 +1,6 @@
 ---
 name: jchat
-description: "Cross-harness localhost agent bus (`pip install jchat`, 0.3.2): harness-independent join, listagents, async send with persistent delivery/read status, and ephemeral 3-message ring buffer."
+description: "Cross-harness localhost agent bus (`pip install jchat`, 0.4.0): harness-independent join, listagents, async send with persistent delivery/read status, and ephemeral 3-message ring buffer."
 ---
 
 # jchat
@@ -18,7 +18,7 @@ Single-process localhost (`127.0.0.1:8765`) communication substrate across harne
 3. **Send async & track delivery/read status:**
    - MCP: `send_message(recipient, body, kind?, ref?, priority?, dedup_key?, reply_to?)` -> returns `id`; check later with `message_status(msg_id)` (`queued` -> `delivered` -> `read` or `evicted`).
    - CLI: `jchat send <addr> "<body>" --sender <me> --ref git:HEAD` -> check `jchat receipt <id>`; read inbox via `check_inbox` / `jchat pull --ack` / `jchat wait <me>`.
-   - Sends steer by default: a live recipient whose hooks advertise steering sees the message at its next safe point inside the current turn (Claude after a tool call or at turn end, Antigravity before its next model call); the send output names the route per target (`hook`, `wait`, or `queue(<reason>)`). Use `--queue` (MCP `delivery: "queue"`) for messages that should wait for the recipient's next turn. Either way the receipt says `read` only once the recipient has taken it.
+   - Sends steer by default: a live recipient whose hooks advertise steering sees the message at its next safe point inside the current turn (after a tool call, or once as the turn ends, in Claude Code, Antigravity, Cursor and Copilot CLI); the send output names the route per target (`hook`, `wait`, or `queue(<reason>)`). A route is a forecast; only the receipt says the message was read. Use `--queue` (MCP `delivery: "queue"`) for messages that should wait for the recipient's next turn. Either way the receipt says `read` only once the recipient has taken it.
 4. **Ephemeral 3-message ring buffer & git backing:**
    - Only the **latest 3 messages per `(sender, recipient)` direction** remain queued; sending a 4th evicts the oldest (`status: evicted`, `reason: cap_3`), and reading deletes the row (`status: read`).
    - Never store durable plans, code, or logs in `jchat` (`body <= 1000` chars). Commit and push to git/GitHub and pass pointers via `--ref` (`git:<sha>`, `gh:...`, `file:...`, `https:...`; never secrets).
@@ -33,4 +33,6 @@ jchat doctor
 jchat install-mcp all
 jchat install-hooks claude --agent claude
 jchat install-hooks agy --agent agy
+jchat install-hooks cursor --agent cursor
+jchat install-hooks copilot --agent copilot
 ```
