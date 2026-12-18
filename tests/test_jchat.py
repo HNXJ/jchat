@@ -1680,3 +1680,62 @@ def test_install_hooks_cursor_and_copilot(tmp_path: Path) -> None:
     copilot.write_text(json.dumps({"version": 1, "hooks": {"agentStop": [{"bash": "mine.sh"}]}}), encoding="utf-8")
     jchat.install_hooks("copilot", "copilot", remove=True, settings_path=copilot)
     assert copilot.exists()  # never deletes a file jchat did not write
+
+
+def test_read_hook_payload_handles_over_64kib_post_tool_use(monkeypatch) -> None:
+    import io
+
+    big_payload = json.dumps(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-big-1234",
+            "tool_response": "x" * 100_000,
+        }
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(big_payload))
+    parsed = jchat._read_hook_payload()
+    assert parsed["hook_event_name"] == "PostToolUse"
+    assert parsed["session_id"] == "sess-big-1234"
+
+
+def test_local_bus_stop_with_active_waiter_closes_cleanly(tmp_path: Path) -> None:
+    errors: list[Exception] = []
+    got: list[dict[str, object]] = []
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        def _waiter() -> None:
+            try:
+                got.append(jchat._http_json(bus.url, "/wait?agent=w1&timeout=5", timeout=6.0))
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_waiter)
+        t.start()
+        deadline = time.monotonic() + 3.0
+        while "w1" not in bus.store.status()["online_agents"]:
+            assert time.monotonic() < deadline, "waiter never came online"
+            time.sleep(0.02)
+        bus.stop()
+        t.join(timeout=3.0)
+    assert not errors, errors
+    assert got == [{"messages": []}], got
+
+
+def test_install_hooks_invalid_json_raises_validation_error(tmp_path: Path) -> None:
+    bad = tmp_path / "settings.json"
+    bad.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(jchat.ValidationError):
+        jchat.install_hooks("claude", "claude", settings_path=bad)
+
+
+def test_install_copilot_hooks_remove_preserves_other_hooks(tmp_path: Path) -> None:
+    target = tmp_path / "jchat.json"
+    jchat.install_hooks("copilot", "copilot", settings_path=target)
+    data = json.loads(target.read_text(encoding="utf-8"))
+    data["hooks"]["postToolUse"].append({"type": "command", "bash": "echo keep-me", "timeoutSec": 5})
+    target.write_text(json.dumps(data), encoding="utf-8")
+    jchat.install_hooks("copilot", "copilot", remove=True, settings_path=target)
+    assert target.exists()
+    after = json.loads(target.read_text(encoding="utf-8"))
+    cmds = [e.get("bash", "") for v in after["hooks"].values() for e in v]
+    assert "echo keep-me" in cmds
+    assert not any("jchat" in c for c in cmds)

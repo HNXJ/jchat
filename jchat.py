@@ -388,7 +388,7 @@ def _read_hook_payload() -> dict[str, Any]:
             ready = [stream]
         if not ready:
             return {}
-        payload = json.loads(stream.read(65536) or "{}")
+        payload = json.loads(stream.read(4 * 1024 * 1024) or "{}")
     except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -415,10 +415,14 @@ class BusStore:
         self._waiters: dict[str, int] = {}
         self._closing = False
 
-    def close(self) -> None:
-        with self._lock:
+    def wake_waiters(self) -> None:
+        with self._notify_cond:
             self._closing = True
             self._notify_cond.notify_all()
+
+    def close(self) -> None:
+        with self._lock:
+            self.wake_waiters()
             self._conn.close()
 
     def _record_receipt(
@@ -1128,11 +1132,12 @@ class LocalBus:
             if self._stopped:
                 return
             self._stopped = True
-            self.store.close()
+            self.store.wake_waiters()
             self._server.shutdown()
             self._server.server_close()
             if self._thread is not None and self._thread is not threading.current_thread():
                 self._thread.join(timeout=2.0)
+            self.store.close()
 
     def __enter__(self) -> "LocalBus":
         return self.start()
@@ -1413,15 +1418,7 @@ def install_hooks(
     if remove and not target.exists():
         return target
 
-    data: dict[str, Any] = {}
-    if target.exists():
-        raw = target.read_text(encoding="utf-8").strip()
-        if raw:
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValidationError(f"existing config must be a JSON object: {target}")
-        bak = target.with_name(f"{target.name}.bak-{int(time.time())}")
-        bak.write_bytes(target.read_bytes())
+    data = _load_json_config(target)
 
     hooks_obj = data.get("hooks")
     if hooks_obj is None:
@@ -1480,10 +1477,18 @@ def _load_json_config(target: Path) -> dict[str, Any]:
     if target.exists():
         raw = target.read_text(encoding="utf-8").strip()
         if raw:
-            data = json.loads(raw)
+            try:
+                data = json.loads(raw)
+            except ValueError as exc:
+                raise ValidationError(f"invalid JSON in {target}: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValidationError(f"existing config must be a JSON object: {target}")
-        target.with_name(f"{target.name}.bak-{int(time.time())}").write_bytes(target.read_bytes())
+        bak = target.with_name(f"{target.name}.bak-{int(time.time())}")
+        bak.write_bytes(target.read_bytes())
+        try:
+            os.chmod(bak, 0o600)
+        except OSError:
+            pass
     return data
 
 
@@ -1493,15 +1498,18 @@ def _strip_legacy_hooks(legacy: Path) -> None:
     if not legacy.exists():
         return
     try:
-        data = json.loads(legacy.read_text(encoding="utf-8") or "{}")
+        probe = json.loads(legacy.read_text(encoding="utf-8") or "{}")
     except ValueError:
         return
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict) or not any(
-        isinstance(v, list) and any(_is_jchat_hook(e) for e in v) for v in hooks.values()
+    probe_hooks = probe.get("hooks") if isinstance(probe, dict) else None
+    if not isinstance(probe_hooks, dict) or not any(
+        isinstance(v, list) and any(_is_jchat_hook(e) for e in v) for v in probe_hooks.values()
     ):
         return
     data = _load_json_config(legacy)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return
     for event, entries in list(hooks.items()):
         if isinstance(entries, list):
             kept = [e for e in entries if not _is_jchat_hook(e)]
@@ -1554,10 +1562,32 @@ def _install_copilot_hooks(cmd: str, remove: bool, target: Path) -> Path:
     """Copilot CLI loads every *.json in ~/.copilot/hooks/; jchat owns its own file there. Copilot's
     camelCase events carry no event name in the payload, so each command names its event."""
     if remove:
-        hooks = _load_json_config(target).get("hooks") if target.exists() else None
-        entries = [e for v in hooks.values() if isinstance(v, list) for e in v] if isinstance(hooks, dict) else []
+        if not target.exists():
+            return target
+        data = _load_json_config(target)
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return target
+        entries = [e for v in hooks.values() if isinstance(v, list) for e in v]
         if entries and all(_is_jchat_hook(e) for e in entries):
             target.unlink()  # only a file jchat wrote; the backup stays beside it
+            return target
+        changed = False
+        for event, ev_entries in list(hooks.items()):
+            if isinstance(ev_entries, list):
+                kept = [e for e in ev_entries if not _is_jchat_hook(e)]
+                if len(kept) != len(ev_entries):
+                    changed = True
+                if kept:
+                    hooks[event] = kept
+                else:
+                    hooks.pop(event, None)
+        if changed:
+            if hooks:
+                data["hooks"] = hooks
+            else:
+                data.pop("hooks", None)
+            _write_json_atomic(target, data)
         return target
     hooks = {ev: [{"type": "command", "bash": f"{cmd} --event {ev}", "timeoutSec": 10}] for ev in HOOK_FORMATS["copilot"]}
     _load_json_config(target)  # back up whatever is there
