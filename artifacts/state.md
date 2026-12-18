@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@_temp_steer-040@4db442a · 2026-12-17
+Stamp: jchat@dev@05a1b35 · 2026-12-18
 Version: 0.4.0 on the candidate branch (unreleased); PyPI and `main` at 0.3.2
 posture: active
 
@@ -22,7 +22,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Last gate results
 
-- `pytest -q tests/test_jchat.py`: `73 passed` on py3.15 and py3.14 (`jarness-test`). Before the `_http_json` fix, `test_stop_restart_preserves_queue_and_warns_version_mismatch` failed 2 of 24 full runs with `IncompleteRead`; the new test reproduced it red; after the fix that test passed 40 of 40 runs alone.
+- `pytest -q tests/test_jchat.py`: `77 passed` on py3.15 (`2026-12-18` after >64KiB hook payload, bus shutdown order, hook config `ValidationError`/`0o600`, and Copilot partial-remove fixes); prior `73 passed` on py3.15 and py3.14 (`jarness-test`).
 - Mutation check (17 mutants on the contract code, full test file each): 17 killed, including the pre-write peer check, the Cursor abnormal-finish guard, the hook cap and the `HTTPException` mapping.
 - `jchat doctor`: `DOCTOR: PASS (jchat 0.4.0)`, from source and from a freshly built `jchat-0.4.0-py3-none-any.whl` in a scratch venv.
 
