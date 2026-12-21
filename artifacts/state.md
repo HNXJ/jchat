@@ -1,12 +1,14 @@
 # state
 
-Stamp: jchat@dev@9d05a94 · 2026-12-21 (plus the install-hooks default fix committed after it)
-Version: 0.4.0 released (`main` == tag `v0.4.0` == `9d05a94`, PyPI 0.4.0); `dev` carries one unreleased fix
+Stamp: jchat@dev@0debbcd · 2026-12-21
+Version: 0.4.1 released (`main` == tag `v0.4.1` == `0debbcd`, PyPI 0.4.1)
 posture: active
 
 Overwritten each session. Where this file and git or a gate disagree, git and the gate win.
 
 ## Works (with evidence)
+
+- `jchat 0.4.1` released 2026-12-21 on Hamm's word: `main` == tag `v0.4.1` == `0debbcd`; release run 50908074995 (tests and publish) success; PyPI serves the 0.4.1 wheel and sdist. Changes: `install-hooks <harness>` without `--agent` names sessions after the harness; `install-hooks opencode` refuses (`P-1`). Independent review ACCEPT with nits; `94 passed` on py3.15; doctor PASS. vlix: `pip install -U`, `jchat restart` (pid 2949973, 0.4.1), doctor PASS, refusal checked live (exit 1, nothing written), skill copied to both profiles.
 
 - `jchat 0.4.0` released 2026-12-21 on Hamm's word: `main` == tag `v0.4.0` == `9d05a94`; GitHub release; PyPI wheel and sdist published by CI run 50876009995 (tests 3.11 to 3.15 and publish success). vlix synced: `pip install -U`, `jchat restart` (daemon pid 2812945, 0.4.0), hooks reinstalled for Claude (work and alt profiles) and agy (gains `Stop`), `jchat doctor` PASS; a board message reached this session through the new PostToolUse hook.
 - 0.4.0 delivery: one delivery contract for every harness (`docs/spec.md`, Delivery Contract). Hook events map to `turn` / `mid` / `end` phases (`HOOK_FORMATS`); `jchat hook --format text|agy|cursor|copilot` (`--event` for Copilot). `end` continues a turn once and never after a continuation or an abnormal finish. Waiters lease and mark `read` only after the reply is written to an open peer (checked again just before the write). One hook run takes at most 5 messages (`HOOK_MAX_MESSAGES`), so the output stays under the 10,000-character context limit of Cursor, which drops anything longer, and of Claude Code. Hook runs always state the steer flag. Dedup hits report the stored mode per target (`delivery`, `dedup: true`). Claude-format hooks run by Cursor (`cursor_version`) or Copilot (`COPILOT_HOOK_DEPTH`) are ignored. A daemon reply cut off mid-body (stop/restart polling) raises `UnreachableError`, not a raw `http.client` error.
@@ -19,7 +21,6 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Broken or in flight
 
-- 0.4.1 candidate (release authorized by Hamm 2026-12-21): `install-hooks <harness>` without `--agent` names sessions after the harness (0.4.0 wrote `--agent agent`; vlix repaired by hand), and `install-hooks opencode` refuses (`P-1`). Independent review ACCEPT with nits; `94 passed` on py3.15.
 - 0.4.0 qualification (2026-12-21), closure review ACCEPT with nits (fixed: `fanout_unsupported` claims narrowed to `@all`, since a 0.3.x daemon rejects `@repo:`; changelog notes the compact `listagents` default and mixed-version behavior): git cache bounded (`GIT_CACHE_MAX=256`, expired then oldest pruned; branch change visible after `GIT_CACHE_S`); CLI/MCP fan-out to a pre-0.4.0 daemon fails with `fanout_unsupported` instead of silently queueing to a literal `all` (found by the mixed-version check on a copy of the live DB: 215 sessions, 116 messages, 743 receipts migrated; 0.3.2 CLI against the 0.4.0 daemon OK); `CHANGELOG.md` and the README upgrade steps added. Interactive Cursor stays unverified live.
 
 ## Last gate results
@@ -37,4 +38,4 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 ## Next action
 
 - Host sync (authorized by Hamm 2026-12-21) for vmac, vwin-pc, vwin-bastoslab, vmac-office: not reachable from vlix (no SSH route); do it at each host's next check-in: `pip install -U jchat`, `jchat restart`, `jchat install-hooks <harness> --agent <harness>` per installed harness, `jchat doctor`.
-- Post-deployment evaluation: after a representative period, measure from receipts and logs only: board receipt volume (baseline at 0.4.0 install, 24 h: board 921 of 937 receipts; all 301 `cap_3` evictions and 140 of 145 `ttl_expired` failures are board; peer traffic 16 receipts, 5 failed; `listagents` 24 lines, 988 chars; 0 cards with `doing`; query in jarness `artifacts/ref/handout_2026-12-21.md`), `list_agents` size, `failed`/`evicted` receipts, stale cards, coordination failures. The board START/END removal deploys with the jarness board change (H-34 ruled inconclusive by Hamm 2026-12-21, clearing C-76).
+- Post-deployment evaluation: after a representative period, measure from receipts and logs only: board receipt volume (baseline at 0.4.0 install, 24 h: board 921 of 937 receipts; all 301 `cap_3` evictions and 140 of 145 `ttl_expired` failures are board; peer traffic 16 receipts, 5 failed; `listagents` 24 lines, 988 chars; 0 cards with `doing`; query in jarness `artifacts/ref/handout_2026-12-21.md`), `list_agents` size, `failed`/`evicted` receipts, stale cards, coordination failures. The board START/END removal deploys with the jarness board change (on jarness `dev@3c532ae` since 2026-12-21, gate RELEASE OK; jarness installs only from `main`, so it reaches hosts when Hamm approves that jarness `main` push).
