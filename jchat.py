@@ -58,6 +58,7 @@ STEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 # a tag ends in a letter or digit, so sentence punctuation stays out ("thanks @agy."); fan-out tokens are not tags
 TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@(?!all(?![A-Za-z0-9._-]*[A-Za-z0-9])|repo:)([A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?)")
 MSG_ID_RE = re.compile(r"[0-9a-f]{32}")
+TAKEN = " after delivery"  # receipt reason suffix: the message was handed out before it was displaced or expired
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
 LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches the model; installs remove the entry
 # One delivery contract for every hook-capable harness: each hook event has a phase.
@@ -186,7 +187,7 @@ def default_url() -> str:
 
 def _split_url(url: str) -> tuple[str, int]:
     """(host, port) of a bus URL; the scheme and the port may be left out."""
-    m = re.fullmatch(r"(?:http://)?([^/:@?#\s]+)(?::(\d{1,5}))?/?", url.strip())
+    m = re.fullmatch(r"(?:http://)?([^/:@?#\s]+)(?::(\d{1,5}))?/?", url.strip().lower())
     if not m:
         raise ValidationError(f"invalid jchat url {url!r}; expected http://{DEFAULT_HOST}:<port>")
     return m[1], int(m[2] or DEFAULT_PORT)
@@ -562,6 +563,8 @@ class BusStore:
         eff_recipient = recipient or (prev["recipient"] if prev else "")
         eff_reply_to = reply_to or (prev["reply_to"] if prev else "")
         eff_reply_target = eff_sender
+        if status in ("evicted", "failed") and prev and prev["status"] == "delivered":
+            reason += TAKEN  # its recipient holds it: an ack may still arrive
         self._conn.execute(
             """
             INSERT INTO receipts (id, status, reason, sender, recipient, reply_to, reply_target, ts)
@@ -913,8 +916,8 @@ class BusStore:
             )
             deleted = cur.rowcount > 0
             prev = self._conn.execute("SELECT recipient, reason FROM receipts WHERE id = ?", (msg_id,)).fetchone()
-            if deleted or (prev and prev["recipient"] == agent):
-                # also when the row expired or was displaced after the recipient took it: it was read all the same
+            if deleted or (prev and prev["recipient"] == agent and prev["reason"].endswith(TAKEN)):
+                # the row expired or was displaced after the recipient took it: it was read all the same
                 reason = prev["reason"] if prev and prev["reason"].startswith("steered:") else ""
                 self._record_receipt(msg_id, "read", reason)
             self._conn.commit()
@@ -1395,11 +1398,13 @@ def _http_json(
     try:
         code = int(status_line.split(" ", 2)[1])
         res = json.loads(raw.decode("utf-8"))
+        if not isinstance(res, dict):
+            raise ValueError("not an object")
     except (IndexError, ValueError):
         raise JChatError(f"{url} did not answer like a jchat daemon: {status_line[:80]!r}") from None
     if code < 400:
         return res
-    detail = str(res["error"]) if isinstance(res, dict) and res.get("error") else status_line
+    detail = str(res["error"]) if res.get("error") else status_line
     if code == 400:
         raise ValidationError(detail)
     if code == 422:
@@ -1570,6 +1575,8 @@ def ack_messages(target: str, msgs: Sequence[dict[str, Any]]) -> None:
 def _write_out(text: str) -> None:
     """Print and flush. A closed pipe (the harness gave up on this process) is an error, so nothing gets acked."""
     try:
+        if sys.stdout is None:  # started with stdout closed: print would drop the text silently
+            raise OSError("stdout is closed")
         print(text, flush=True)
     except OSError as exc:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")  # the interpreter flushes stdout again at exit
@@ -2274,8 +2281,7 @@ def run_mcp_server(
     finally:
         if not _is_disabled():
             try:
-                raw_url = (url or default_url()).rstrip("/")
-                _http_json(raw_url, "/unregister", {"addr": self_addr}, timeout=0.5)
+                _http_json(_loopback_url(url), "/unregister", {"addr": self_addr}, timeout=0.5)
             except Exception:
                 pass
     return 0

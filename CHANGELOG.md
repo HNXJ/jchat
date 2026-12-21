@@ -7,7 +7,7 @@
 - `GET /sessions` marks `superseded` sessions: quiet for over an hour while their process has a newer session, or without a tracked process.
 
 ### Changed
-- Hooks run in about 40 ms instead of 100 to 120 ms (Python 3.15): the client uses a plain socket instead of `urllib.request`, and imports load only when needed. `http_proxy` no longer applies to the bus.
+- Hooks run in about 40 ms instead of 100 to 120 ms (Python 3.15, measured on one loaded host): the client uses a plain socket instead of `urllib.request`, and imports load only when needed. `http_proxy` no longer applies to the bus.
 - Fan-out skips superseded sessions, and they leave the registry after 24 h unless the owner renamed them.
 - A queue-mode send to an address nobody live reads reports the route reason `no_live_session` instead of `queue_requested`.
 - `jchat reply` to an unknown message id fails with `unknown_message` instead of queueing to the id.
@@ -15,7 +15,7 @@
 
 ### Fixed
 - A hook, `pull --ack`, `wait` or MCP `check_inbox` that dies before its output is written no longer loses the messages: they are marked `read` only after the output is flushed, and are delivered again with the same id otherwise.
-- `@agy.` in a body no longer sends to `agy.`; `@all` and `@repo:` in a body no longer queue to a dead inbox.
+- `@agy.` in a body sends to `agy`, not `agy.` (a tag now ends in a letter or digit); `@all` and `@repo:` in a body no longer queue to a dead inbox.
 - Receipts: an expired message reads `failed` (`ttl_expired`) at once, and a displaced or expired one is no longer reported as `queued` after a waiter disconnects.
 - Any spelling of the untrusted-data frame inside a body is broken up, not only the exact closing tag.
 

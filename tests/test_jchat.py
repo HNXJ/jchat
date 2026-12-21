@@ -2230,7 +2230,11 @@ def test_receipts_tell_what_happened_to_expired_and_displaced_messages(tmp_path:
         assert st.receipt(first)["status"] == "evicted"  # gone, so not queued again
         st.ack(first, "someone.else")
         assert st.receipt(first)["status"] == "evicted"
+        assert st.receipt(first)["reason"] == "cap_3 after delivery"
         assert st.ack(first, "c")["deleted"] is False and st.receipt(first)["status"] == "read"
+        unseen = [st.send("a", "d", f"m{i}")["id"] for i in range(4)][0]  # displaced before "d" ever pulled
+        st.ack(unseen, "d")
+        assert (st.receipt(unseen)["status"], st.receipt(unseen)["reason"]) == ("evicted", "cap_3")
     finally:
         st.close()
 
@@ -2258,12 +2262,24 @@ def test_hook_whose_output_is_lost_keeps_the_message(tmp_path: Path, event: str)
 
 def test_mcp_check_inbox_acks_after_the_result_is_written(tmp_path: Path) -> None:
     with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
-        mid = bus.store.send("peer", "claude.limit123", "via mcp")["id"]
-        acked: list[str] = []
+        mid = bus.store.send("peer", "claude.mcp9999", "via mcp")["id"]
+        reply_read = threading.Event()
+        order: list[bool] = []
         real = bus.store.ack
-        bus.store.ack = lambda m, a: acked.append(bus.store.receipt(m)["status"]) or real(m, a)
-        assert "via mcp" in _check_inbox_reply(bus.url, tmp_path, {})
-        assert acked == ["delivered"] and bus.store.receipt(mid)["status"] == "read"
+        bus.store.ack = lambda m, a: order.append(reply_read.wait(5)) or real(m, a)  # an early ack waits in vain
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "mcp", "--agent", "claude",
+             "--session-id", "mcp9999", "--url", bus.url, "--cwd", str(tmp_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            assert "via mcp" in _mcp_call(proc, 1, "check_inbox", {})["content"][0]["text"]
+            reply_read.set()
+        finally:
+            proc.stdin.close()
+            proc.wait(10)
+            proc.stdout.close()
+        assert order == [True] and bus.store.receipt(mid)["status"] == "read"
 
 
 def test_frame_spellings_in_a_body_are_neutralized() -> None:
