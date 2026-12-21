@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@dev@333ffd7 · 2026-12-21
+Stamp: jchat@dev@50dc28d · 2026-12-21
 Version: 0.4.0 on the candidate branch (unreleased); PyPI and `main` at 0.3.2
 posture: active
 
@@ -23,7 +23,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Last gate results
 
-- `pytest -q tests/`: `92 passed` on py3.15 on the release candidate (2026-12-21); `jchat.py doctor`: `DOCTOR: PASS (jchat 0.4.0)`.
+- `pytest -q tests/`: `92 passed` on py3.15 at `50dc28d` (2026-12-21); `jchat.py doctor`: `DOCTOR: PASS (jchat 0.4.0)`; hosted CI run 50864992670 success on 3.11 to 3.15; wheel `jchat-0.4.0-py3-none-any.whl` (sha256 `9b19eb64…`) installs in a clean venv, doctor PASS.
 - Fleet mutation check (21 mutants on cards, fan-out, roster, git cache, `fanout_unsupported`): 18 killed first; the 3 survivors (quiet untracked sessions excluded from fan-out, roster cap, `evicted=` in the send line) were test gaps, now covered: 21 of 21 killed.
 - `pytest -q tests/test_jchat.py`: `77 passed` on py3.15 (`2026-12-18` after >64KiB hook payload, bus shutdown order, hook config `ValidationError`/`0o600`, and Copilot partial-remove fixes); prior `73 passed` on py3.15 and py3.14 (`jarness-test`).
 - Mutation check (17 mutants on the contract code, full test file each): 17 killed, including the pre-write peer check, the Cursor abnormal-finish guard, the hook cap and the `HTTPException` mapping.
