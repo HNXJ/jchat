@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `jchat install-hooks <harness>` without `--agent` names sessions after the harness (`claude.*`, `agy.*`) instead of `agent.*`.
+
 ## 0.4.0
 
 ### Added
@@ -21,4 +26,4 @@
 - `@all` sent to a daemon older than 0.4.0 fails with `fanout_unsupported` instead of silently queueing to a literal `all` inbox (an old daemon rejects `@repo:` as an invalid name).
 
 ### Upgrade
-Existing databases migrate in place on first start. A 0.3.x client works against a 0.4.0 daemon; a 0.4.0 client against a 0.3.x daemon gets a clear error for `card` and `@all`. On each host: `pip install -U jchat`, `jchat restart`, then rerun `jchat install-hooks <harness>` for each installed harness (Antigravity gains `Stop`; Cursor and Copilot are new installs), and `jchat doctor`.
+Existing databases migrate in place on first start. A 0.3.x client works against a 0.4.0 daemon; a 0.4.0 client against a 0.3.x daemon gets a clear error for `card` and `@all`. On each host: `pip install -U jchat`, `jchat restart`, then rerun `jchat install-hooks <harness> --agent <harness>` for each installed harness (Antigravity gains `Stop`; Cursor and Copilot are new installs), and `jchat doctor`.

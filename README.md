@@ -11,7 +11,7 @@ pip install jchat
 jchat doctor
 ```
 
-Upgrading a host from 0.3.x: `pip install -U jchat`, then `jchat restart` (the old daemon keeps serving until restarted, and `@all` sent to it fails with `fanout_unsupported`), then rerun `jchat install-hooks <harness>` for each installed harness. See [CHANGELOG.md](CHANGELOG.md).
+Upgrading a host from 0.3.x: `pip install -U jchat`, then `jchat restart` (the old daemon keeps serving until restarted, and `@all` sent to it fails with `fanout_unsupported`), then rerun `jchat install-hooks <harness> --agent <harness>` for each installed harness (0.4.0 without `--agent` names sessions `agent.*`). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 

@@ -1727,6 +1727,13 @@ def test_install_hooks_invalid_json_raises_validation_error(tmp_path: Path) -> N
         jchat.install_hooks("claude", "claude", settings_path=bad)
 
 
+def test_install_hooks_cli_defaults_the_agent_to_the_harness(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    assert jchat.main(["install-hooks", "claude", "--settings", str(settings)]) == 0
+    text = settings.read_text(encoding="utf-8")
+    assert "--agent claude" in text and "--agent agent" not in text
+
+
 def test_install_copilot_hooks_remove_preserves_other_hooks(tmp_path: Path) -> None:
     target = tmp_path / "jchat.json"
     jchat.install_hooks("copilot", "copilot", settings_path=target)

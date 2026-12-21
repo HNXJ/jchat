@@ -2527,7 +2527,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("install-hooks", help="install or remove single-process hook entries")
     p.add_argument("harness", choices=SUPPORTED_HARNESSES)
-    p.add_argument("--agent", default="agent")
+    p.add_argument("--agent", default=None, help="session name prefix (default: the harness)")
     p.add_argument("--remove", action="store_true")
     p.add_argument("--settings", default=None)
 
@@ -2556,7 +2556,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "doctor":
             return run_doctor()
         if args.cmd == "install-hooks":
-            path = install_hooks(args.harness, args.agent, remove=args.remove, settings_path=args.settings)
+            path = install_hooks(args.harness, args.agent or args.harness, remove=args.remove, settings_path=args.settings)
             print(f"{'removed' if args.remove else 'installed'} jchat hooks for {args.harness} -> {path}")
             return 0
         if args.cmd == "install-mcp":
