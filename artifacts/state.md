@@ -1,6 +1,6 @@
 # state
 
-Stamp: jchat@dev@05a1b35 · 2026-12-18
+Stamp: jchat@dev@333ffd7 · 2026-12-21
 Version: 0.4.0 on the candidate branch (unreleased); PyPI and `main` at 0.3.2
 posture: active
 
@@ -10,6 +10,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 - `jchat 0.3.2` released (`main` == tag `v0.3.2` == `5ed102e`; PyPI `0.3.2`).
 - 0.4.0 candidate: one delivery contract for every harness (`docs/spec.md`, Delivery Contract). Hook events map to `turn` / `mid` / `end` phases (`HOOK_FORMATS`); `jchat hook --format text|agy|cursor|copilot` (`--event` for Copilot). `end` continues a turn once and never after a continuation or an abnormal finish. Waiters lease and mark `read` only after the reply is written to an open peer (checked again just before the write). One hook run takes at most 5 messages (`HOOK_MAX_MESSAGES`), so the output stays under the 10,000-character context limit of Cursor, which drops anything longer, and of Claude Code. Hook runs always state the steer flag. Dedup hits report the stored mode per target (`delivery`, `dedup: true`). Claude-format hooks run by Cursor (`cursor_version`) or Copilot (`COPILOT_HOOK_DEPTH`) are ignored. A daemon reply cut off mid-body (stop/restart polling) raises `UnreachableError`, not a raw `http.client` error.
+- Fleet awareness (2026-12-21, `docs/spec.md` Design Rules 8 to 10): session cards (`name` with owner rename recorded in `title_by`, self-only `doing` with timestamp, repo and branch from git); `jchat card`, `POST /card`, MCP `card`; compact roster lines in `listagents` and MCP `list_agents` (525 vs 5,795 chars for 11 live sessions); `@all` / `@repo:<owner/repo>` fan-out, queued by default, through per-recipient delivery with matched and evicted counts shown; SessionStart roster capped at 1,800 chars. Card authorization is attestation, not security. `jchat.py` grew about 8.8%. The jarness board stopped START/END broadcasts (98.3% of 926 receipts in 23.9 h) and sends only kill notices; that change sits on jarness `_temp_board-targeted`.
 - Live e2e on real harness CLIs (isolated bus, project-level hooks, `JCHAT_DISABLED=1` for user-level hooks), 2026-12-17: matrix in `docs/spec.md`. Claude Code, agy 1.6.0 and Copilot CLI 1.0.128 deliver in tool-running and active turns, keep messages queued when killed, and deliver after an idle resume; Cursor CLI print mode delivers at `postToolUse` only (no `stop` / `beforeSubmitPrompt` events). `jchat wait`: read in about 0.04 s; a killed waiter leaves messages queued.
 - opencode 2.4.4: `/api/session/{id}/synthetic` accepts idempotent steer items without starting the agent (scratch session, via `opencode api`, no credential read); not wired (no session mapping, no model to verify, acceptance is not a read). opencode loads a config with a `hooks` key and drops it (`opencode debug config`), so `install-hooks opencode` is inert but harmless.
 - Claude Code channels: documented, not wired (per-launch opt-in, ignored under `-p`, org policy gate, no delivery acknowledgement).
@@ -18,10 +19,11 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Broken or in flight
 
-- Nothing in flight. 0.4.0 candidate integrated into `dev`; reviewer ACCEPT at `4db442a` (second pass, after REVISE on `5c24230`). Interactive Cursor stays unverified live.
+- Nothing in flight. Fleet cards: reviewer ACCEPT with nits at `333ffd7` (second pass, after REVISE on `54f4844`); open nit: `_GIT_CACHE` is never pruned (bounded by distinct cwds). Interactive Cursor stays unverified live.
 
 ## Last gate results
 
+- `pytest -q tests/`: `88 passed` on py3.15 at `333ffd7` (2026-12-21); `jchat.py doctor`: `DOCTOR: PASS (jchat 0.4.0)`. Mutation check not rerun for the fleet change.
 - `pytest -q tests/test_jchat.py`: `77 passed` on py3.15 (`2026-12-18` after >64KiB hook payload, bus shutdown order, hook config `ValidationError`/`0o600`, and Copilot partial-remove fixes); prior `73 passed` on py3.15 and py3.14 (`jarness-test`).
 - Mutation check (17 mutants on the contract code, full test file each): 17 killed, including the pre-write peer check, the Cursor abnormal-finish guard, the hook cap and the `HTTPException` mapping.
 - `jchat doctor`: `DOCTOR: PASS (jchat 0.4.0)`, from source and from a freshly built `jchat-0.4.0-py3-none-any.whl` in a scratch venv.
