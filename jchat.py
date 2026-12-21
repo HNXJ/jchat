@@ -136,7 +136,7 @@ LABEL_BAD_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\\[\\]]")  # one line,
 ROSTER_CHARS = 1800  # startup roster budget: about one message, inside the hook context limit
 CARD_LINE_MAX = 240  # one card line, so a long label cannot crowd out the rest of the roster
 GIT_CACHE_S = 30.0
-GIT_CACHE_MAX = 256  # distinct session folders; expired entries go first, then the oldest
+GIT_CACHE_MAX = 256  # distinct session folders; expired entries go first, then the first inserted
 _GIT_CACHE: dict[str, tuple[float, str, str]] = {}
 _GIT_CACHE_LOCK = threading.Lock()
 
@@ -1350,8 +1350,8 @@ def _send_via_bus(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     token = _fanout_token(payload.get("recipient"))
     if token and "fanout" not in res:
         raise DeliveryError(
-            f"fanout_unsupported: the daemon at {url} did not expand {token!r}; message {res.get('id', '?')} reached "
-            f"no session; run `jchat restart` to load jchat {VERSION}"
+            f"fanout_unsupported: the daemon at {url} did not expand {token!r}; message {res.get('id', '?')} sits in a "
+            f"literal {token!r} inbox that no session reads; run `jchat restart` to load jchat {VERSION}"
         )
     return res
 

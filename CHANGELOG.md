@@ -12,13 +12,13 @@
 ### Changed
 - A hook run delivers at most 5 messages, keeping its output under the 10,000-character hook limit.
 - A waiter marks a message `read` only after its reply reaches a live reader.
-- MCP `list_agents` returns compact text by default.
+- CLI `listagents` and MCP `list_agents` print one compact line per session by default; scripts that parse the old output should use `--json`.
 - Registration titles are cleaned to one line; after an owner rename, a registration no longer changes the name.
 
 ### Fixed
 - Hook payloads over 64 KiB are read whole.
 - The daemon shuts down in order, and a reply cut off mid-body raises `UnreachableError`.
-- A fan-out to a daemon older than 0.4.0 fails with `fanout_unsupported` instead of reaching no one.
+- `@all` sent to a daemon older than 0.4.0 fails with `fanout_unsupported` instead of silently queueing to a literal `all` inbox (an old daemon rejects `@repo:` as an invalid name).
 
 ### Upgrade
-Existing databases migrate in place on first start. On each host: `pip install -U jchat`, `jchat restart`, then rerun `jchat install-hooks <harness>` for each installed harness (Antigravity gains `Stop`; Cursor and Copilot are new installs), and `jchat doctor`.
+Existing databases migrate in place on first start. A 0.3.x client works against a 0.4.0 daemon; a 0.4.0 client against a 0.3.x daemon gets a clear error for `card` and `@all`. On each host: `pip install -U jchat`, `jchat restart`, then rerun `jchat install-hooks <harness>` for each installed harness (Antigravity gains `Stop`; Cursor and Copilot are new installs), and `jchat doctor`.

@@ -19,7 +19,7 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Broken or in flight
 
-- 0.4.0 release candidate on `_temp_v040-rc` (2026-12-21), awaiting closure review: git cache bounded (`GIT_CACHE_MAX=256`, expired then oldest pruned; branch change visible after `GIT_CACHE_S`); CLI/MCP fan-out to a pre-0.4.0 daemon fails with `fanout_unsupported` instead of silently queueing to a literal `all` (found by the mixed-version check on a copy of the live DB: 215 sessions, 116 messages, 743 receipts migrated; 0.3.2 CLI against the 0.4.0 daemon OK); `CHANGELOG.md` and the README upgrade steps added. Interactive Cursor stays unverified live.
+- 0.4.0 release candidate (2026-12-21), closure review ACCEPT with nits (fixed: `fanout_unsupported` claims narrowed to `@all`, since a 0.3.x daemon rejects `@repo:`; changelog notes the compact `listagents` default and mixed-version behavior). Awaiting Hamm's release decision: git cache bounded (`GIT_CACHE_MAX=256`, expired then oldest pruned; branch change visible after `GIT_CACHE_S`); CLI/MCP fan-out to a pre-0.4.0 daemon fails with `fanout_unsupported` instead of silently queueing to a literal `all` (found by the mixed-version check on a copy of the live DB: 215 sessions, 116 messages, 743 receipts migrated; 0.3.2 CLI against the 0.4.0 daemon OK); `CHANGELOG.md` and the README upgrade steps added. Interactive Cursor stays unverified live.
 
 ## Last gate results
 
