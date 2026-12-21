@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+# Python 3.15+ defers these until first use (PEP 810); older versions ignore the list and import them here.
+# A hook process runs at every tool call of every agent and needs none of them.
+__lazy_modules__ = [
+    "argparse", "collections.abc", "shlex", "shutil", "signal", "sqlite3", "subprocess", "tempfile", "typing",
+    "urllib.parse", "uuid",
+]
+
 import argparse
 import fcntl
-import http.client
 import json
 import os
 import re
@@ -19,16 +25,14 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
+import types
 import urllib.parse
-import urllib.request
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY = 1000
@@ -40,6 +44,7 @@ RECEIPT_TTL_S = 86400.0
 MAX_WAIT_CHUNK_S = 60.0
 WAIT_LIVENESS_S = 0.5  # how often a blocked waiter's connection is checked for EOF
 DEFAULT_STALE_SESSION_S = 3600.0
+SESSION_TTL_S = 86400.0  # an old conversation of a still-running process leaves the registry after this
 DEFAULT_MAX_PER_SIDE = 3
 KINDS = ("notify", "verify", "claim", "ask", "status")
 PRIORITIES = ("normal", "urgent")
@@ -50,7 +55,9 @@ REF_PREFIXES = ("git:", "gh:", "drive:", "file:", "https:")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
-TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+# a tag ends in a letter or digit, so sentence punctuation stays out ("thanks @agy."); fan-out tokens are not tags
+TAG_RE = re.compile(r"(?<![A-Za-z0-9._-])@(?!all(?![A-Za-z0-9._-]*[A-Za-z0-9])|repo:)([A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?)")
+MSG_ID_RE = re.compile(r"[0-9a-f]{32}")
 SECRET_RE = re.compile(r"(?i)([?&](token|key|sig|secret|password)=|bearer\s+[A-Za-z0-9._-]+)")
 LEGACY_HOOK_EVENTS = ("PreToolUse",)  # plain PreToolUse stdout never reaches the model; installs remove the entry
 # One delivery contract for every hook-capable harness: each hook event has a phase.
@@ -153,6 +160,10 @@ class UnreachableError(JChatError):
     """The daemon did not answer (down, restarting or killed); distinct from an HTTP error reply."""
 
 
+class NotFoundError(JChatError):
+    """The daemon has no such record (unknown or expired id)."""
+
+
 class DeliveryError(JChatError):
     """Delivery failed (for example target offline with require_online)."""
 
@@ -171,6 +182,20 @@ def default_db_path(state_dir: Path | None = None) -> Path:
 
 def default_url() -> str:
     return (os.environ.get("JCHAT_URL") or f"http://{DEFAULT_HOST}:{DEFAULT_PORT}").rstrip("/")
+
+
+def _split_url(url: str) -> tuple[str, int]:
+    """(host, port) of a bus URL; the scheme and the port may be left out."""
+    m = re.fullmatch(r"(?:http://)?([^/:@?#\s]+)(?::(\d{1,5}))?/?", url.strip())
+    if not m:
+        raise ValidationError(f"invalid jchat url {url!r}; expected http://{DEFAULT_HOST}:<port>")
+    return m[1], int(m[2] or DEFAULT_PORT)
+
+
+def _loopback_url(url: str | None) -> str:
+    """The normalized bus URL (argument, else JCHAT_URL, else the default); any other host is refused."""
+    host, port = _split_url(url or default_url())
+    return f"http://{validate_loopback_host(host)}:{port}"
 
 
 def validate_name(value: str, label: str = "agent") -> str:
@@ -235,7 +260,8 @@ def wrap_untrusted(msg: dict[str, Any]) -> str:
     if msg.get("reply_to"):
         hdr += f" reply_to={_clean_hdr(msg['reply_to'])}"
     hdr += "]"
-    safe_body = str(msg.get("body", "")).replace("[/JCHAT UNTRUSTED DATA", "[ /JCHAT UNTRUSTED DATA")
+    # no spelling of the frame survives in a body: neither an early close nor a second, forged header
+    safe_body = re.sub(r"(?i)\[(?=\s*/?\s*jchat\s+untrusted)", "[ ", str(msg.get("body", "")))
     return f"{hdr}\n{safe_body}\n[/JCHAT UNTRUSTED DATA]"
 
 
@@ -417,12 +443,20 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _session_alive(row_dict: dict[str, Any]) -> bool:
-    """True when the session's PID exists and (if recorded) its start token still matches."""
-    pid = int(row_dict.get("pid") or 0)
+def _session_alive(row_dict: dict[str, Any], seen: dict[tuple[int, str], bool] | None = None) -> bool:
+    """True when the session's PID exists and (if recorded) its start token still matches. `seen` shares one check
+    among the sessions of a process: one app can hold hundreds, and each check is several `ps` runs on macOS."""
+    key = (int(row_dict.get("pid") or 0), _session_pid_start(row_dict))
+    if seen is None:
+        return _process_alive(*key)
+    if key not in seen:
+        seen[key] = _process_alive(*key)
+    return seen[key]
+
+
+def _process_alive(pid: int, pstart: str) -> bool:
     if not _pid_alive(pid):
         return False
-    pstart = _session_pid_start(row_dict)
     if pid > 0 and pstart:
         cur_start = _proc_start_field(pid)
         if cur_start and cur_start != pstart:
@@ -694,17 +728,24 @@ class BusStore:
             }
             if fanout:
                 res["fanout"] = {"token": token, "matched": len(targets)}
+            unread = [r["target"] for r in routes if r["reason"] == "no_live_session"]
+            if unread:
+                res["note"] = (
+                    f"no live session or waiter reads {', '.join(unread)}; the message waits there until one joins or it "
+                    "expires. Live addresses: `jchat listagents` (MCP list_agents)"
+                )
             return res
 
     def _fanout_targets(self, sender: str, token: str) -> list[str]:
-        """Addresses of live sessions other than the sender, all or in one canonical repo. Idle sessions whose
-        process is alive count (they read at their next turn); an empty match is an error, never a silent no-op."""
+        """Addresses of live sessions other than the sender, all or in one canonical repo. An idle session counts
+        while it is the latest of its live process (it reads at its next turn); quiet older conversations of that
+        process and quiet untracked sessions do not. An empty match is an error, never a silent no-op."""
         want = "" if token == "all" else token[len("repo:"):].strip().lower()
         if token != "all" and not want:
             raise ValidationError("repo: needs a repository, e.g. repo:owner/name or repo:name")
         out = [
-            str(s["addr"]) for s in self.list_sessions(include_stale=True)
-            if s["addr"] != sender and not (s["stale"] and int(s["pid"] or 0) <= 0)
+            str(s["addr"]) for s in self.list_sessions(include_stale=True, git=bool(want))
+            if s["addr"] != sender and not s["superseded"]
             and (not want or want in (s["repo"], s["repo"].rsplit("/", 1)[-1]))
         ]
         if not out:
@@ -717,14 +758,15 @@ class BusStore:
         Receipts stay `queued` until a consumer actually takes the message."""
         out: list[dict[str, str]] = []
         rows = [dict(r) for r in self._conn.execute("SELECT * FROM sessions").fetchall()]
+        checked: dict[tuple[int, str], bool] = {}
         for target, delivery in modes.items():
             if self._waiters.get(target, 0) > 0:  # a blocked waiter sits between turns: it takes either mode
                 out.append({"target": target, "route": "wait", "reason": ""})
                 continue
-            if delivery == "queue":
+            live = [r for r in rows if target in (r["addr"], r["harness"]) and _session_alive(r, checked)]
+            if delivery == "queue" and live:
                 out.append({"target": target, "route": "queue", "reason": "queue_requested"})
                 continue
-            live = [r for r in rows if target in (r["addr"], r["harness"]) and _session_alive(r)]
             steer = sorted({str(_session_meta(r).get("steer") or "") for r in live} - {""})
             if steer:
                 out.append({"target": target, "route": ",".join(steer), "reason": ""})
@@ -850,14 +892,13 @@ class BusStore:
         """Second phase of a waiter delivery: read once the reply was written, else back in the queue."""
         if not msg_ids:
             return
-        placeholders = ",".join("?" for _ in msg_ids)
         with self._lock:
-            if delivered:
-                self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", list(msg_ids))
-            else:
-                self._conn.execute(f"UPDATE messages SET lease_until = 0 WHERE id IN ({placeholders})", list(msg_ids))
             for mid in msg_ids:
-                self._record_receipt(mid, "read" if delivered else "queued")
+                if delivered:
+                    self._conn.execute("DELETE FROM messages WHERE id = ?", (mid,))
+                    self._record_receipt(mid, "read")
+                elif self._conn.execute("UPDATE messages SET lease_until = 0 WHERE id = ?", (mid,)).rowcount:
+                    self._record_receipt(mid, "queued")  # a displaced or expired message keeps that receipt
             self._conn.commit()
             if not delivered:
                 self._notify_cond.notify_all()
@@ -871,14 +912,18 @@ class BusStore:
                 "DELETE FROM messages WHERE id = ? AND recipient = ?", (msg_id, agent)
             )
             deleted = cur.rowcount > 0
-            if deleted:
-                self._record_receipt(msg_id, "read")
+            prev = self._conn.execute("SELECT recipient, reason FROM receipts WHERE id = ?", (msg_id,)).fetchone()
+            if deleted or (prev and prev["recipient"] == agent):
+                # also when the row expired or was displaced after the recipient took it: it was read all the same
+                reason = prev["reason"] if prev and prev["reason"].startswith("steered:") else ""
+                self._record_receipt(msg_id, "read", reason)
             self._conn.commit()
             return {"id": msg_id, "status": "read", "deleted": deleted}
 
     def receipt(self, msg_id: str) -> dict[str, Any] | None:
         now = time.time()
         with self._lock:
+            self._purge_expired(now)  # else an expired message still reads as queued
             row = self._conn.execute("SELECT * FROM receipts WHERE id = ?", (msg_id,)).fetchone()
             if row is None:
                 return None
@@ -1008,16 +1053,26 @@ class BusStore:
                 "SELECT recipient, COUNT(*) AS n FROM messages GROUP BY recipient"
             ).fetchall()
             queued_by_agent = {r["recipient"]: r["n"] for r in queued_rows}
-            rows = self._conn.execute("SELECT * FROM sessions").fetchall()
+            rows = [dict(r) for r in self._conn.execute("SELECT * FROM sessions").fetchall()]
+            checked: dict[tuple[int, str], bool] = {}
+            newest: dict[int, float] = {}  # per process: when its most recent session was seen
+            for d in rows:
+                newest[d["pid"]] = max(newest.get(d["pid"], 0.0), float(d["last_seen_ts"]))
             dead_addrs: list[str] = []
             out: list[dict[str, Any]] = []
-            for row in rows:
-                d = dict(row)
+            for d in rows:
                 addr = d["addr"]
                 online = self._waiters.get(addr, 0) > 0
-                alive = _session_alive(d)
-                dead = (not online) and (not alive)
-                stale = dead or ((not online) and (now - float(d["last_seen_ts"])) > stale_s)
+                alive = _session_alive(d, checked)
+                unseen = now - float(d["last_seen_ts"])
+                # a quiet session whose process has since moved on to another one: its conversation is most likely
+                # closed (one agy process kept 234 of them), though the process still runs
+                superseded = not online and unseen > DEFAULT_STALE_SESSION_S and (
+                    d["pid"] <= 0 or float(d["last_seen_ts"]) < newest[d["pid"]]
+                )
+                expired = superseded and unseen > SESSION_TTL_S and not str(d["title_by"]).startswith("owner via ")
+                dead = expired or ((not online) and (not alive))
+                stale = dead or ((not online) and unseen > stale_s)
                 if dead:
                     dead_addrs.append(addr)
                     continue
@@ -1026,6 +1081,7 @@ class BusStore:
                 d["online"] = online
                 d["alive"] = alive
                 d["stale"] = stale
+                d["superseded"] = superseded
                 d["queued"] = queued_by_agent.get(addr, 0)
                 out.append(d)
             if dead_addrs:
@@ -1086,6 +1142,8 @@ class LocalBus:
         self._stopped = False
 
     def _build_server(self, host: str, port: int) -> ThreadingHTTPServer:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # daemon only: slow to import
+
         store = self.store
 
         class _Handler(BaseHTTPRequestHandler):
@@ -1314,34 +1372,41 @@ def _http_json(
     payload: dict[str, Any] | None = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(
-        f"{url.rstrip('/')}{path}",
-        data=data,
-        headers=headers,
-        method="POST" if payload is not None else "GET",
-    )
+    """One request over a plain socket. `urllib.request` would cost each hook most of its run time in imports and
+    would send loopback traffic through an `http_proxy`. The daemon closes the connection after each reply."""
+    host, port = _split_url(url)
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    head = f"{'POST' if payload is not None else 'GET'} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n"
+    if payload is not None:
+        head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.reason
-        try:
-            body = json.loads(exc.read().decode("utf-8", errors="replace"))
-            if isinstance(body, dict) and body.get("error"):
-                detail = str(body["error"])
-        except Exception:
-            pass
-        if exc.code == 400:
-            raise ValidationError(detail) from None
-        if exc.code == 422:
-            raise DeliveryError(detail) from None
-        raise JChatError(f"HTTP {exc.code}: {detail}") from None
-    except (OSError, http.client.HTTPException) as exc:  # HTTPException: the daemon exited mid-reply
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(head.encode("ascii") + b"\r\n" + body)
+            chunks: list[bytes] = []
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+    except OSError as exc:
         raise UnreachableError(f"cannot reach jchat at {url}: {exc}") from None
+    raw_head, sep, raw = b"".join(chunks).partition(b"\r\n\r\n")
+    status_line, *header_lines = raw_head.decode("latin-1").split("\r\n")
+    want = next((v.strip() for k, _, v in (h.partition(":") for h in header_lines) if k.lower() == "content-length"), "")
+    if not sep or (want.isdigit() and len(raw) < int(want)):
+        raise UnreachableError(f"cannot reach jchat at {url}: reply cut off")  # the daemon exited mid-reply
+    try:
+        code = int(status_line.split(" ", 2)[1])
+        res = json.loads(raw.decode("utf-8"))
+    except (IndexError, ValueError):
+        raise JChatError(f"{url} did not answer like a jchat daemon: {status_line[:80]!r}") from None
+    if code < 400:
+        return res
+    detail = str(res["error"]) if isinstance(res, dict) and res.get("error") else status_line
+    if code == 400:
+        raise ValidationError(detail)
+    if code == 422:
+        raise DeliveryError(detail)
+    if code == 404:
+        raise NotFoundError(f"HTTP 404: {detail}")
+    raise JChatError(f"HTTP {code}: {detail}")
 
 
 def _send_via_bus(url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1363,11 +1428,8 @@ def ensure_running(
     db_path: Path | None = None,
 ) -> str:
     """Guarantee exactly one localhost jchat daemon is running at url, auto-starting if needed."""
-    target = (url or default_url()).rstrip("/")
-    parsed = urllib.parse.urlsplit(target)
-    host = validate_loopback_host(parsed.hostname or DEFAULT_HOST)
-    port = int(parsed.port or DEFAULT_PORT)
-    target = f"http://{host}:{port}"
+    target = _loopback_url(url)
+    host, port = _split_url(target)
 
     try:
         info = _http_json(target, "/health", timeout=0.4)
@@ -1434,11 +1496,7 @@ def ensure_running(
 
 def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
     """Gracefully stop a running localhost jchat daemon via SIGTERM, preserving SQLite state."""
-    raw = (url or default_url()).rstrip("/")
-    parsed = urllib.parse.urlsplit(raw)
-    host = validate_loopback_host(parsed.hostname or DEFAULT_HOST)
-    port = int(parsed.port or DEFAULT_PORT)
-    target = f"http://{host}:{port}"
+    target = _loopback_url(url)
 
     try:
         info = _http_json(target, "/health", timeout=0.4)
@@ -1467,16 +1525,20 @@ def stop_daemon(url: str | None = None, *, timeout: float = 5.0) -> dict[str, An
 
 
 def pull_inboxes(
-    target: str, addrs: Sequence[str], limit: int, *, delivery: str | None = None, steered_by: str = ""
+    target: str, addrs: Sequence[str], limit: int, *, delivery: str | None = None, steered_by: str = "",
+    priority: str | None = None, lease_s: float = DEFAULT_LEASE_S,
 ) -> list[dict[str, Any]]:
-    """Pull and ack up to `limit` messages in total, in `addrs` order (own inbox before role inbox).
-    If a later pull fails after an earlier one acked messages, return those instead of losing them.
+    """Lease up to `limit` messages in total, in `addrs` order (own inbox before role inbox). The caller hands them
+    over, then calls `ack_messages`; a caller killed in between loses nothing, since the lease runs out.
+    If a later pull fails after an earlier one returned messages, return those.
     `delivery="steer"` takes only steer-mode messages (mid-turn pickup); queue-mode ones stay for the turn boundary."""
     if limit <= 0:
         raise ValidationError("limit must be positive")
     for addr in addrs:
         validate_name(addr, "agent")
-    req: dict[str, Any] = {"ack": True}
+    req: dict[str, Any] = {"ack": False, "lease_s": lease_s}
+    if priority is not None:
+        req["priority"] = priority
     if delivery is not None:
         req["delivery"] = delivery
     if steered_by:
@@ -1492,6 +1554,26 @@ def pull_inboxes(
                 raise
             break
     return msgs
+
+
+def ack_messages(target: str, msgs: Sequence[dict[str, Any]]) -> None:
+    """Mark leased messages read, after they were handed to the reader. A failed ack only means a second delivery."""
+    for m in msgs:
+        try:
+            _http_json(target, "/ack", {"id": m["id"], "agent": m["recipient"]})
+        except UnreachableError:
+            return
+        except JChatError:
+            continue
+
+
+def _write_out(text: str) -> None:
+    """Print and flush. A closed pipe (the harness gave up on this process) is an error, so nothing gets acked."""
+    try:
+        print(text, flush=True)
+    except OSError as exc:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # the interpreter flushes stdout again at exit
+        raise JChatError(f"output not delivered: {exc}") from None
 
 
 def wait_messages(
@@ -2000,14 +2082,14 @@ def _reply_via_bus(
 ) -> dict[str, Any]:
     recipient = target
     reply_to = ""
-    try:
-        rec = _http_json(target_url, f"/receipt/{urllib.parse.quote(target, safe='')}")
-        rt = str(rec.get("reply_target") or "")
-        if rt:
-            recipient = rt
-            reply_to = target
-    except JChatError:
-        pass
+    if MSG_ID_RE.fullmatch(target):
+        try:
+            recipient = str(_http_json(target_url, f"/receipt/{target}").get("reply_target") or "")
+        except NotFoundError:
+            recipient = ""
+        if not recipient:  # never queue to the id itself: no session reads that inbox
+            raise DeliveryError(f"unknown_message: no receipt for {target} (kept 24 h); reply to the sender's address")
+        reply_to = target
     return _http_json(
         target_url,
         "/send",
@@ -2056,6 +2138,8 @@ def run_mcp_server(
         )
         return bus_url
 
+    taken: list[dict[str, Any]] = []  # leased by the current call, acked once its result is written
+
     def _emit(payload: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(payload) + "\n")
         sys.stdout.flush()
@@ -2064,7 +2148,7 @@ def run_mcp_server(
         return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
     def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal eff_cwd, title
+        nonlocal eff_cwd, title, taken
         bus_url = _register()
         if name == "join":
             if args.get("title"):
@@ -2118,9 +2202,10 @@ def run_mcp_server(
                 raise ValidationError("limit must be positive")
             if wait_s > 0:
                 also = (role,) if role != self_addr else ()
-                msgs = wait_messages(self_addr, also=also, url=bus_url, state_dir=state_dir, timeout=wait_s, ack=True, limit=limit)
+                msgs = wait_messages(self_addr, also=also, url=bus_url, state_dir=state_dir, timeout=wait_s, ack=False, limit=limit)
             else:
                 msgs = pull_inboxes(bus_url, (self_addr, role), limit)
+            taken = msgs
             if not msgs:
                 return _tool_result("(inbox empty)")
             return _tool_result("\n".join(wrap_untrusted(m) for m in msgs))
@@ -2165,11 +2250,13 @@ def run_mcp_server(
                 elif method == "tools/call":
                     tname = str(params.get("name") or "")
                     targs = params.get("arguments") or {}
+                    taken = []
                     try:
                         res = _handle_tool(tname, targs if isinstance(targs, dict) else {})
                     except JChatError as exc:
                         res = _tool_result(f"jchat error: {exc}", is_error=True)
                     _emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+                    ack_messages(_loopback_url(url), taken)
                 elif method == "shutdown":
                     _emit({"jsonrpc": "2.0", "id": req_id, "result": None})
                 else:
@@ -2271,14 +2358,14 @@ def _serve_cmd(args: argparse.Namespace) -> int:
 
 def _print_msgs(msgs: list[dict[str, Any]], *, as_json: bool, raw: bool) -> None:
     if as_json:
-        print(json.dumps({"messages": msgs}))
-        return
-    for msg in msgs:
-        print(
+        _write_out(json.dumps({"messages": msgs}))
+    elif msgs:
+        _write_out("\n".join(
             f"[{msg.get('id')}] from={msg.get('sender')} to={msg.get('recipient')}: {msg.get('body')}"
             if raw
             else wrap_untrusted(msg)
-        )
+            for msg in msgs
+        ))
 
 
 def _print_sessions(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
@@ -2365,6 +2452,12 @@ def _send_line(res: dict[str, Any]) -> str:
     return f"{line} via {routes}" if routes else line
 
 
+def _print_sent(res: dict[str, Any], *, as_json: bool) -> None:
+    print(json.dumps(res) if as_json else _send_line(res))
+    if res.get("note") and not as_json:
+        print(f"jchat: note: {res['note']}", file=sys.stderr)
+
+
 def _agent_arg(args: argparse.Namespace) -> str:
     agent = getattr(args, "agent", None) or getattr(args, "agent_pos", None) or os.environ.get("JCHAT_AGENT")
     if not agent:
@@ -2372,7 +2465,28 @@ def _agent_arg(args: argparse.Namespace) -> str:
     return validate_name(agent, "agent")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _installed_hook_args(argv: Sequence[str]) -> types.SimpleNamespace | None:
+    """Arguments of a hook command as `install-hooks` writes it, without building the CLI parser (half of an empty
+    hook's run time). None for any other command line: `_parser` then parses it, or reports the error."""
+    if argv[:1] != ["hook"]:
+        return None
+    ns = types.SimpleNamespace(cmd="hook", agent_pos=None, agent=None, format="text", event="", steer=False, limit=20,
+                               url=None, state_dir=None, json=False)
+    it = iter(argv[1:])
+    for arg in it:
+        if arg == "--steer":
+            ns.steer = True
+        elif arg in ("--agent", "--format", "--event"):
+            value = next(it, "")
+            if not value or value.startswith("-") or (arg == "--format" and value not in HOOK_FORMATS):
+                return None
+            setattr(ns, arg[2:], value)
+        else:
+            return None
+    return ns
+
+
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="jchat", description="Single-process localhost agent bus.")
     ap.add_argument("--version", action="version", version=f"jchat {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2549,7 +2663,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("doctor", help="run built-in localhost self-test")
 
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    args = _installed_hook_args(argv) or _parser().parse_args(argv)
     sdir = Path(args.state_dir) if getattr(args, "state_dir", None) else None
     try:
         if args.cmd == "serve":
@@ -2644,10 +2763,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "status":
             if args.no_start:
-                raw_url = (args.url or default_url()).rstrip("/")
-                parsed_u = urllib.parse.urlsplit(raw_url)
-                host = validate_loopback_host(parsed_u.hostname or DEFAULT_HOST)
-                target = f"http://{host}:{int(parsed_u.port or DEFAULT_PORT)}"
+                target = _loopback_url(args.url)
             else:
                 target = ensure_running(args.url, state_dir=sdir)
             st = _http_json(target, "/status")
@@ -2698,13 +2814,13 @@ def main(argv: list[str] | None = None) -> int:
                     "delivery": "queue" if args.queue else "steer" if args.steer else "",
                 },
             )
-            print(json.dumps(res) if args.json else _send_line(res))
+            _print_sent(res, as_json=args.json)
             return 0
         if args.cmd == "reply":
             body = sys.stdin.read() if args.body == "-" else args.body
             target = ensure_running(args.url, state_dir=sdir)
             res = _reply_via_bus(target, args.target, body, sender=args.sender, ref=args.ref)
-            print(json.dumps(res) if args.json else _send_line(res))
+            _print_sent(res, as_json=args.json)
             return 0
         if args.cmd == "wait":
             addr = _agent_arg(args)
@@ -2726,9 +2842,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except JChatError:
                 pass
-            msgs = wait_messages(addr, url=args.url, state_dir=sdir, timeout=args.timeout, ack=not args.no_ack, limit=args.limit)
+            msgs = wait_messages(addr, url=args.url, state_dir=sdir, timeout=args.timeout, ack=False, limit=args.limit)
             if msgs or args.json:
                 _print_msgs(msgs, as_json=args.json, raw=args.raw)
+            if not args.no_ack:
+                ack_messages(target, msgs)
             return 0
         if args.cmd == "pull":
             if int(args.limit) <= 0:
@@ -2742,22 +2860,10 @@ def main(argv: list[str] | None = None) -> int:
                 if part.strip()
             ]
             addrs = list(dict.fromkeys([primary, *extras]))
-            if args.ack and len(addrs) > 1 and args.priority is None and args.lease_s == DEFAULT_LEASE_S:
-                msgs = pull_inboxes(target, addrs, args.limit)
-            else:
-                msgs = []
-                remaining = int(args.limit)
-                for a in addrs:
-                    if remaining <= 0:
-                        break
-                    batch = _http_json(
-                        target,
-                        "/pull",
-                        {"agent": a, "limit": remaining, "priority": args.priority, "lease_s": args.lease_s, "ack": args.ack},
-                    ).get("messages", [])
-                    msgs.extend(batch)
-                    remaining -= len(batch)
+            msgs = pull_inboxes(target, addrs, args.limit, priority=args.priority, lease_s=args.lease_s)
             _print_msgs(msgs, as_json=args.json, raw=args.raw)
+            if args.ack:
+                ack_messages(target, msgs)
             return 0
         if args.cmd == "ack":
             target = ensure_running(args.url, state_dir=sdir)
@@ -2827,11 +2933,12 @@ def main(argv: list[str] | None = None) -> int:
             out = _hook_output(fmt, event, phase, text)
             if out is not None:
                 if out or fmt != "text":
-                    print(json.dumps(out))
+                    _write_out(json.dumps(out))
             elif args.json:
-                print(json.dumps({"messages": msgs, "roster": roster} if roster else {"messages": msgs}))
+                _write_out(json.dumps({"messages": msgs, "roster": roster} if roster else {"messages": msgs}))
             elif text:
-                print(text)
+                _write_out(text)
+            ack_messages(target, msgs)
             return 0
     except JChatError as exc:
         print(f"jchat: error: {exc}", file=sys.stderr)

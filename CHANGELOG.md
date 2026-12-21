@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+- `send` says when nobody live reads a recipient: a `note` in the response, printed on stderr by the CLI.
+- `GET /sessions` marks `superseded` sessions: quiet for over an hour while their process has a newer session, or without a tracked process.
+
+### Changed
+- Hooks run in about 40 ms instead of 100 to 120 ms (Python 3.15): the client uses a plain socket instead of `urllib.request`, and imports load only when needed. `http_proxy` no longer applies to the bus.
+- Fan-out skips superseded sessions, and they leave the registry after 24 h unless the owner renamed them.
+- A queue-mode send to an address nobody live reads reports the route reason `no_live_session` instead of `queue_requested`.
+- `jchat reply` to an unknown message id fails with `unknown_message` instead of queueing to the id.
+- `JCHAT_URL` and `--url` accept only a loopback host with optional `http://` and port; a path or other scheme is refused.
+
+### Fixed
+- A hook, `pull --ack`, `wait` or MCP `check_inbox` that dies before its output is written no longer loses the messages: they are marked `read` only after the output is flushed, and are delivered again with the same id otherwise.
+- `@agy.` in a body no longer sends to `agy.`; `@all` and `@repo:` in a body no longer queue to a dead inbox.
+- Receipts: an expired message reads `failed` (`ttl_expired`) at once, and a displaced or expired one is no longer reported as `queued` after a waiter disconnects.
+- Any spelling of the untrusted-data frame inside a body is broken up, not only the exact closing tag.
+
+### Upgrade
+`pip install -U jchat`, then `jchat restart`. Hooks and MCP entries need no change. 0.4.1 clients and daemons work with 0.5.0 ones.
+
 ## 0.4.1
 
 ### Changed

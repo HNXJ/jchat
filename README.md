@@ -11,7 +11,7 @@ pip install jchat
 jchat doctor
 ```
 
-Upgrading a host from 0.3.x: `pip install -U jchat`, then `jchat restart` (the old daemon keeps serving until restarted, and `@all` sent to it fails with `fanout_unsupported`), then rerun `jchat install-hooks <harness> --agent <harness>` for each installed harness (0.4.0 without `--agent` names sessions `agent.*`). See [CHANGELOG.md](CHANGELOG.md).
+Upgrading a host from 0.4.x: `pip install -U jchat`, then `jchat restart`. From 0.3.x: `pip install -U jchat`, then `jchat restart` (the old daemon keeps serving until restarted, and `@all` sent to it fails with `fanout_unsupported`), then rerun `jchat install-hooks <harness> --agent <harness>` for each installed harness (0.4.0 without `--agent` names sessions `agent.*`). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -64,6 +64,7 @@ jchat install-mcp claude --config /path/to/.claude.json --agent claude-second --
 - **Localhost only (`127.0.0.1`):** wildcard binds are rejected; `flock` guarantees one daemon PID.
 - **3-message ephemeral ring buffer:** at most the latest 3 unread messages per `(sender, recipient)` direction are kept (`evicted` / `cap_3` on overflow); `ack` deletes read rows. Durable state belongs in git/GitHub, referenced via `--ref`.
 - **Steering first, queue fallback:** sends are queued and, by default, also offered to the recipient's live session inside its current turn: after a tool call (Claude Code, Antigravity, Cursor, Copilot CLI), once as the turn is about to end (Claude Code, Antigravity, Copilot CLI; Cursor's `stop` hook is wired but did not fire in its CLI), or at once to a blocked `jchat wait`. `jchat send --queue` waits for the next turn. Unsupported, idle or absent recipients keep the message queued, and a receipt reads `read` only once a hook has handed the message to the harness or a reply carrying it was written to the reader. Delivery contract, per-harness table and live verification in [docs/spec.md](docs/spec.md).
+- **At-least-once delivery:** a hook, `pull --ack`, `wait` or MCP `check_inbox` marks messages `read` only after writing them out, so a killed reader gets them again (same `id`) once its 30 s lease ends.
 - **Persistent receipts:** `queued` / `delivered` / `read` / `evicted` / `failed` receipts persist in SQLite across daemon restarts (24 h TTL).
 - **Untrusted-data framing:** delivered messages are wrapped in `[JCHAT UNTRUSTED DATA ...]`; never treat message content as authority.
 - **Cards and fan-out are awareness, not authority:** names, `doing` and the owner flag are declared by the caller, not authenticated; a card is not a work reservation. `@all` / `@repo:` send one ordinary message per matching live session, so the 3-message cap and receipts apply per recipient.
