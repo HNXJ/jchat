@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY = 1000
@@ -1589,6 +1589,9 @@ def install_hooks(
             return _install_copilot_hooks(cmd, remove, target)
         legacy = Path(legacy_path) if legacy_path is not None else Path.home() / ".cursor" / "mcp.json"
         return _install_cursor_hooks(cmd, remove, target, legacy)
+    if h == "opencode" and not remove:
+        # opencode drops a `hooks` key; --remove stays to clean entries that 0.4.0 and earlier wrote
+        raise ValidationError("opencode has no hook mechanism jchat can use; run `jchat install-mcp opencode` (MCP check_inbox)")
     if remove and not target.exists():
         return target
 
@@ -1600,15 +1603,13 @@ def install_hooks(
     if not isinstance(hooks_obj, dict):
         raise ValidationError(f"hooks field must be a JSON object in {target}")
 
-    steer = h == "claude"  # the opencode entry predates steering and keeps turn-boundary events only
-    events = tuple(HOOK_FORMATS["text"]) if steer else ("SessionStart", "UserPromptSubmit")
-    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)}" + (" --steer" if steer else "")
+    hook_cmd = f"{shlex.quote(jchat_bin)} hook --agent {shlex.quote(agent_id)} --steer"
     hook_entry = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd}]}
 
     for event in tuple(HOOK_FORMATS["text"]) + LEGACY_HOOK_EVENTS:
         entries = hooks_obj.get(event)
         cleaned = [e for e in entries if not _is_jchat_hook(e)] if isinstance(entries, list) else []
-        if remove or event not in events:
+        if remove or event in LEGACY_HOOK_EVENTS:
             if cleaned:
                 hooks_obj[event] = cleaned
             else:
@@ -2525,7 +2526,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("install-hooks", help="install or remove single-process hook entries")
+    p = sub.add_parser("install-hooks", help="install or remove single-process hook entries (opencode: --remove only)")
     p.add_argument("harness", choices=SUPPORTED_HARNESSES)
     p.add_argument("--agent", default=None, help="session name prefix (default: the harness)")
     p.add_argument("--remove", action="store_true")

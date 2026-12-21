@@ -1734,6 +1734,19 @@ def test_install_hooks_cli_defaults_the_agent_to_the_harness(tmp_path: Path) -> 
     assert "--agent claude" in text and "--agent agent" not in text
 
 
+def test_install_hooks_opencode_refuses_install_but_removes_old_entries(tmp_path: Path) -> None:
+    cfg = tmp_path / "opencode.json"
+    old = {"matcher": "", "hooks": [{"type": "command", "command": "jchat hook --agent opencode"}]}
+    keep = {"matcher": "", "hooks": [{"type": "command", "command": "echo keep-me"}]}
+    cfg.write_text(json.dumps({"model": "x", "hooks": {"SessionStart": [old, keep], "UserPromptSubmit": [old]}}), encoding="utf-8")
+    before = cfg.read_text(encoding="utf-8")
+    with pytest.raises(jchat.ValidationError, match="install-mcp opencode"):
+        jchat.install_hooks("opencode", "opencode", settings_path=cfg)
+    assert cfg.read_text(encoding="utf-8") == before  # a refused install writes nothing
+    jchat.install_hooks("opencode", "opencode", remove=True, settings_path=cfg)
+    assert json.loads(cfg.read_text(encoding="utf-8")) == {"model": "x", "hooks": {"SessionStart": [keep]}}
+
+
 def test_install_copilot_hooks_remove_preserves_other_hooks(tmp_path: Path) -> None:
     target = tmp_path / "jchat.json"
     jchat.install_hooks("copilot", "copilot", settings_path=target)

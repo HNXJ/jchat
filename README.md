@@ -52,7 +52,7 @@ jchat install-hooks cursor --agent cursor    # ~/.cursor/hooks.json: sessionStar
 jchat install-hooks copilot --agent copilot  # $COPILOT_HOME/hooks/jchat.json: sessionStart, userPromptSubmitted, postToolUse, agentStop
 ```
 
-opencode has no hook mechanism jchat can use (`install-hooks opencode` writes an entry opencode ignores); it reads its inbox through MCP `check_inbox`.
+opencode has no hook mechanism jchat can use, so `install-hooks opencode` refuses (`--remove` still cleans entries 0.4.0 and earlier wrote); run `jchat install-mcp opencode` and read the inbox through MCP `check_inbox`.
 
 For an additional profile using a custom config directory:
 ```bash

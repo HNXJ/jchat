@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
+
+### Changed
+- `jchat install-hooks opencode` refuses: opencode drops a `hooks` key, so the entry never ran. Run `jchat install-mcp opencode` and read the inbox through MCP `check_inbox`. `install-hooks opencode --remove` still cleans entries 0.4.0 and earlier wrote.
 
 ### Fixed
 - `jchat install-hooks <harness>` without `--agent` names sessions after the harness (`claude.*`, `agy.*`) instead of `agent.*`.

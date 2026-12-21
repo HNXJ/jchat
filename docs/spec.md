@@ -1,4 +1,4 @@
-# jchat 0.4.0 Specification
+# jchat 0.4.1 Specification
 
 Single-file (`jchat.py`), single-process (`127.0.0.1:8765`), stdlib-only localhost bus for cross-harness session discovery, async signaling, persistent delivery/read receipts, daemon lifecycle (`stop`/`restart`), and stdio MCP bridging (`jchat mcp`).
 
@@ -33,7 +33,7 @@ The same contract holds for every harness; only the hook event names and output 
 | Antigravity (`agy`) | `~/.gemini/config/hooks.json` | `PreInvocation` (`invocationNum > 0`) `injectSteps` | `Stop` `decision: continue` | queued; taken at the next turn's first `PreInvocation` |
 | Cursor | `~/.cursor/hooks.json` | `postToolUse` `additional_context` | `stop` `followup_message` | queued; taken at the next `sessionStart` / `beforeSubmitPrompt` |
 | Copilot CLI | `$COPILOT_HOME/hooks/jchat.json` (`--event`, payloads omit the name) | `postToolUse` `additionalContext` | `agentStop` `decision: block` | queued; taken at the next `sessionStart` / `userPromptSubmitted` |
-| opencode | an entry opencode ignores (its config has no hook key; open decision `P-1`) | none | none | queued; MCP `check_inbox` |
+| opencode | nothing: refused, since its config has no hook key (`--remove` cleans entries from 0.4.0 and earlier) | none | none | queued; MCP `check_inbox` |
 | any `jchat wait` | n/a | returns at once (`wait`) | n/a | queued after the waiter disconnects |
 
 **Live verification (2026-12-17, isolated bus, project-level hook configs).** Each row was run against the real harness CLI in print mode; receipts were read before any pull.
@@ -53,8 +53,8 @@ In every run a queue-mode message stayed `queued` through the turn, the steer to
 **Hook overhead.** One `jchat hook` process per hook event, measured over 50 runs each after 3 warm-ups on a live local bus (Python 3.15, i9-10920X, host load average about 15 on 24 threads): an empty run (any phase or format) has a median of 0.14 to 0.30 s and a 95th percentile up to 0.34 s; a run that delivers one message has a median of 0.29 to 0.32 s and a 95th percentile up to 0.47 s. Bare interpreter start-up is 0.01 to 0.02 s. Most of the rest is module import (`urllib.request` with `http.client`, `email` and `ssl`), not bus work. A hook that finds no daemon starts one first, so its first run is slower.
 
 ## HTTP Endpoints (`127.0.0.1`)
-- `GET /health` -> `{"ok": true, "version": "0.4.0", "node": "localhost", "pid": int}`
-- `GET /status` -> `{"node": "localhost", "version": "0.4.0", "pid": int, "queue_depth": int, "online_agents": [...], "alive_sessions": [...], "agents": [...], "sessions": [...]}`
+- `GET /health` -> `{"ok": true, "version": "0.4.1", "node": "localhost", "pid": int}`
+- `GET /status` -> `{"node": "localhost", "version": "0.4.1", "pid": int, "queue_depth": int, "online_agents": [...], "alive_sessions": [...], "agents": [...], "sessions": [...]}`
 - `GET /sessions` -> `{"sessions": [...]}` (each with `title`, `title_by`, `doing`, `doing_ts`, `repo`, `branch`)
 - `POST /register` / `POST /unregister` -> register or remove a cross-harness session
 - `POST /card` `{addr, by, name?, doing?, owner?}` -> the updated session (`doing` self-only; renaming another needs `owner: true`)
