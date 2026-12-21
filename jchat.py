@@ -136,7 +136,9 @@ LABEL_BAD_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\\[\\]]")  # one line,
 ROSTER_CHARS = 1800  # startup roster budget: about one message, inside the hook context limit
 CARD_LINE_MAX = 240  # one card line, so a long label cannot crowd out the rest of the roster
 GIT_CACHE_S = 30.0
+GIT_CACHE_MAX = 256  # distinct session folders; expired entries go first, then the oldest
 _GIT_CACHE: dict[str, tuple[float, str, str]] = {}
+_GIT_CACHE_LOCK = threading.Lock()
 
 
 class JChatError(Exception):
@@ -250,6 +252,12 @@ def _canonical_repo(url: str) -> str:
     return f"{m.group(1)}/{m.group(2)}".lower() if m else ""
 
 
+def _fanout_token(recipient: Any) -> str:
+    """`all` or `repo:<x>` when the recipient (optionally `@`-prefixed) is a fan-out, else ''."""
+    token = recipient[1:] if isinstance(recipient, str) and recipient.startswith("@") else recipient
+    return token if token == "all" or (isinstance(token, str) and token.startswith("repo:")) else ""
+
+
 def _git_identity(cwd: str) -> tuple[str, str]:
     """(canonical origin repo, branch or short sha) of a session folder; ('', '') outside git. Cached briefly."""
     hit = _GIT_CACHE.get(cwd)
@@ -268,7 +276,14 @@ def _git_identity(cwd: str) -> tuple[str, str]:
     if cwd and os.path.isdir(cwd):
         branch = _git("symbolic-ref", "--short", "-q", "HEAD") or _git("rev-parse", "--short", "HEAD")
         repo = _canonical_repo(_git("config", "--get", "remote.origin.url")) if branch else ""
-    _GIT_CACHE[cwd] = (time.monotonic(), repo, branch)
+    now = time.monotonic()
+    with _GIT_CACHE_LOCK:
+        if cwd not in _GIT_CACHE and len(_GIT_CACHE) >= GIT_CACHE_MAX:
+            for k in [k for k, v in _GIT_CACHE.items() if now - v[0] >= GIT_CACHE_S]:
+                del _GIT_CACHE[k]
+            while len(_GIT_CACHE) >= GIT_CACHE_MAX:
+                del _GIT_CACHE[next(iter(_GIT_CACHE))]
+        _GIT_CACHE[cwd] = (now, repo, branch)
     return repo, branch
 
 
@@ -568,7 +583,7 @@ class BusStore:
         Delivery defaults to `steer` for one recipient and `queue` for a fan-out."""
         validate_name(sender, "sender")
         token = recipient[1:] if isinstance(recipient, str) and recipient.startswith("@") else recipient
-        fanout = token == "all" or (isinstance(token, str) and token.startswith("repo:"))
+        fanout = bool(_fanout_token(recipient))
         delivery = delivery or ("queue" if fanout else "steer")
         if delivery not in DELIVERIES:
             raise ValidationError(f"invalid delivery {delivery!r}; expected {DELIVERIES}")
@@ -1329,6 +1344,18 @@ def _http_json(
         raise UnreachableError(f"cannot reach jchat at {url}: {exc}") from None
 
 
+def _send_via_bus(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST /send. A fan-out the daemon did not expand (one older than fan-out) is an error, not a silent queue."""
+    res = _http_json(url, "/send", payload)
+    token = _fanout_token(payload.get("recipient"))
+    if token and "fanout" not in res:
+        raise DeliveryError(
+            f"fanout_unsupported: the daemon at {url} did not expand {token!r}; message {res.get('id', '?')} reached "
+            f"no session; run `jchat restart` to load jchat {VERSION}"
+        )
+    return res
+
+
 def ensure_running(
     url: str | None = None,
     *,
@@ -2062,9 +2089,8 @@ def run_mcp_server(
         if name == "send_message":
             rec = str(args.get("recipient") or "")
             body = str(args.get("body") or "")
-            sent = _http_json(
+            sent = _send_via_bus(
                 bus_url,
-                "/send",
                 {
                     "sender": self_addr,
                     "recipient": rec,
@@ -2654,9 +2680,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "send":
             body = sys.stdin.read() if args.body == "-" else args.body
             target = ensure_running(args.url, state_dir=sdir)
-            res = _http_json(
+            res = _send_via_bus(
                 target,
-                "/send",
                 {
                     "sender": args.sender,
                     "recipient": args.recipient,

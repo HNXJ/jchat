@@ -1878,6 +1878,23 @@ def test_canonical_repo_and_branch_are_visible_per_session(tmp_path: Path) -> No
         st.close()
 
 
+def test_git_cache_is_bounded_and_a_branch_change_shows_after_expiry(tmp_path: Path, monkeypatch) -> None:
+    repo = _git_repo(tmp_path / "r", "git@github.com:HNXJ/jchat.git", "dev")
+    monkeypatch.setattr(jchat, "_GIT_CACHE", {})
+    assert jchat._git_identity(str(repo)) == ("hnxj/jchat", "dev")
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feature"], check=True, capture_output=True)
+    assert jchat._git_identity(str(repo)) == ("hnxj/jchat", "dev")  # within GIT_CACHE_S: cached
+    t, r, b = jchat._GIT_CACHE[str(repo)]
+    jchat._GIT_CACHE[str(repo)] = (t - jchat.GIT_CACHE_S, r, b)
+    assert jchat._git_identity(str(repo)) == ("hnxj/jchat", "feature")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for i in range(jchat.GIT_CACHE_MAX + 20):
+        jchat._git_identity(f"{plain}/missing{i}")
+    assert len(jchat._GIT_CACHE) <= jchat.GIT_CACHE_MAX
+    assert jchat._git_identity(f"{plain}/missing{jchat.GIT_CACHE_MAX + 19}") == ("", "")
+
+
 def test_all_and_repo_fanout_reuse_per_recipient_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     x = _git_repo(tmp_path / "x", "git@github.com:HNXJ/omission.git", "dev")
     y = _git_repo(tmp_path / "y", "git@github.com:HNXJ/jnwb.git", "main")
@@ -1901,6 +1918,8 @@ def test_all_and_repo_fanout_reuse_per_recipient_delivery(tmp_path: Path, monkey
         assert res["delivery"] == "queue" and {r["route"] for r in res["steer"]} == {"queue"}
         assert all(st.receipt(i)["status"] == "queued" for i in res["ids"])
         assert st.pull("all", ack=True) == []  # no shared "all" inbox
+        got = st.pull("claude.bx", ack=True)  # attribution: the real sender, one ordinary message per recipient
+        assert [(m["sender"], m["recipient"], m["kind"]) for m in got] == [("claude.send", "claude.bx", "claim")]
 
         res = st.send("claude.send", "repo:omission", "taking fig09", kind="claim")
         assert sorted(res["delivered_to"]) == ["agy.cx", "claude.bx"]
@@ -1913,6 +1932,24 @@ def test_all_and_repo_fanout_reuse_per_recipient_delivery(tmp_path: Path, monkey
         assert st.send("claude.send", "agy", "role", delivery="")["delivery"] == "steer"
     finally:
         st.close()
+
+
+def test_fanout_to_a_daemon_without_fanout_fails_visibly(tmp_path: Path, monkeypatch, capsys) -> None:
+    real_send = jchat.BusStore.send
+
+    def pre_fanout_send(self, sender, recipient, body, **kw):  # a 0.3.2 daemon: '@all' is one plain inbox
+        res = real_send(self, sender, "nobody.reads" if recipient == "@all" else recipient, body, **kw)
+        res.pop("fanout", None)
+        return res
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        bus.store.register_session("agy.r1", "agy", pid=os.getpid())
+        monkeypatch.setattr(jchat.BusStore, "send", pre_fanout_send)
+        rc = jchat.main(["send", "@all", "x", "--sender", "claude.s", "--url", bus.url])
+        assert rc != 0 and "fanout_unsupported" in capsys.readouterr().err
+        with pytest.raises(jchat.DeliveryError, match="fanout_unsupported"):
+            jchat._send_via_bus(bus.url, {"sender": "claude.s", "recipient": "@all", "body": "y"})
+        assert jchat._send_via_bus(bus.url, {"sender": "claude.s", "recipient": "agy.r1", "body": "z"})["delivered_to"]
 
 
 def test_fanout_saturation_is_reported_per_recipient(tmp_path: Path) -> None:
@@ -1930,8 +1967,33 @@ def test_fanout_saturation_is_reported_per_recipient(tmp_path: Path) -> None:
         assert [m["body"] for m in st.pull("agy.r1", ack=True)] == ["b1", "b2", "b3"]
         with pytest.raises(jchat.DeliveryError, match="agent_offline"):
             st.send("claude.s", "@all", "need waiters", require_online=True)
+        assert "evicted=2 (oldest unread displaced" in jchat._send_line(res)
     finally:
         st.close()
+
+
+def test_fanout_skips_quiet_untracked_sessions_but_keeps_quiet_live_processes(tmp_path: Path) -> None:
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        st.register_session("claude.s", "claude", pid=os.getpid())
+        st.register_session("agy.idle", "agy", pid=os.getpid())
+        st.register_session("agy.untracked", "agy", pid=0)
+        with st._lock:
+            st._conn.execute("UPDATE sessions SET last_seen_ts = ? WHERE addr != 'claude.s'", (time.time() - 7200,))
+            st._conn.commit()
+        assert st.send("claude.s", "@all", "hi")["delivered_to"] == ["agy.idle"]
+    finally:
+        st.close()
+
+
+def test_roster_stops_at_its_budget(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        for i in range(60):
+            bus.store.register_session(f"agy.p{i:04d}", "agy", title=f"peer-{i}-" + "w" * 40, pid=os.getpid())
+        text = jchat._roster_text(bus.url, "claude.self")
+    body = text.rsplit("\n", 1)[0]
+    assert len(body) <= jchat.ROSTER_CHARS + 20
+    assert body.splitlines()[-1].startswith("+") and body.splitlines()[-1].endswith(" more")
 
 
 def test_card_lines_show_freshness_and_fallbacks() -> None:
