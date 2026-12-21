@@ -613,7 +613,7 @@ def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "join", "arguments": {"title": "review"}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_agents", "arguments": {"verbose": True}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
                 "name": "send_message", "arguments": {"recipient": "peer.1111", "body": "hello via mcp", "ref": "git:HEAD"},
             }},
@@ -636,7 +636,7 @@ def test_mcp_async_tools_roundtrip(tmp_path: Path) -> None:
         by_id = {r["id"]: r for r in replies}
         assert by_id[1]["result"]["serverInfo"]["name"] == "jchat"
         tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
-        assert tool_names == ["join", "list_agents", "send_message", "message_status", "check_inbox"]
+        assert tool_names == ["join", "list_agents", "card", "send_message", "message_status", "check_inbox"]
         join_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
         assert join_payload["addr"] == "claude.sess1234" and join_payload["title"] == "review"
         agents_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
@@ -990,7 +990,7 @@ def test_mcp_and_wait_register_harness_pid(tmp_path: Path) -> None:
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "join", "arguments": {}}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_agents", "arguments": {"verbose": True}}},
             {"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}},
         ]
         stdin_text = "\n".join(json.dumps(r) for r in reqs) + "\n"
@@ -1167,7 +1167,7 @@ def test_mcp_priority_dedup_disabled_and_pull_also(tmp_path: Path, monkeypatch, 
         monkeypatch.setenv("JCHAT_DISABLED", "1")
         reqs_dis = "\n".join([
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_agents", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_agents", "arguments": {"verbose": True}}}),
             json.dumps({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
         ]) + "\n"
         monkeypatch.setattr(jchat.sys, "stdin", io.StringIO(reqs_dis))
@@ -1739,3 +1739,275 @@ def test_install_copilot_hooks_remove_preserves_other_hooks(tmp_path: Path) -> N
     cmds = [e.get("bash", "") for v in after["hooks"].values() for e in v]
     assert "echo keep-me" in cmds
     assert not any("jchat" in c for c in cmds)
+
+
+# --- fleet awareness: session cards, scoped fan-out, startup roster ---
+
+
+def _git_repo(path: Path, remote: str, branch: str) -> Path:
+    path.mkdir(parents=True)
+    for cmd in (["init", "-q", "-b", branch], ["remote", "add", "origin", remote]):
+        subprocess.run(["git", "-C", str(path), *cmd], check=True, capture_output=True)
+    return path
+
+
+def test_card_columns_migrate_from_a_0_4_database(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    old_schema = jchat._SCHEMA
+    for col in jchat._CARD_COLUMNS:
+        old_schema = old_schema.replace(f",\n    {col}", "")
+    assert "doing" not in old_schema
+    conn = sqlite3.connect(db)
+    conn.executescript(old_schema)
+    conn.execute(
+        "INSERT INTO sessions (addr, harness, title, registered_ts, last_seen_ts) VALUES (?,?,?,?,?)",
+        ("claude.old1", "claude", "kept", time.time(), time.time()),
+    )
+    conn.commit()
+    conn.close()
+    st = jchat.BusStore(db)
+    try:
+        s = st.get_session("claude.old1")
+        assert s["title"] == "kept" and s["doing"] == "" and s["doing_ts"] == 0.0
+        st.card("claude.old1", "claude.old1", doing="migrated")
+        assert st.get_session("claude.old1")["doing"] == "migrated"
+    finally:
+        st.close()
+
+
+def test_card_self_update_and_owner_authorized_rename(tmp_path: Path) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        st = bus.store
+        st.register_session("claude.aaaa", "claude", pid=os.getpid())
+        st.register_session("agy.bbbb", "agy", pid=os.getpid())
+        st.card("claude.aaaa", "claude.aaaa", name="omission-main", doing="fig09 regen")
+        s = st.get_session("claude.aaaa")
+        assert (s["title"], s["doing"], s["title_by"]) == ("omission-main", "fig09 regen", "claude.aaaa")
+        assert s["doing_ts"] > 0
+        with pytest.raises(jchat.ValidationError, match="self-only"):
+            st.card("claude.aaaa", "agy.bbbb", doing="hijack")
+        with pytest.raises(jchat.ValidationError, match="owner"):
+            st.card("claude.aaaa", "agy.bbbb", name="hijack")
+        st.card("claude.aaaa", "agy.bbbb", name="omission-lead", owner=True)
+        s = st.get_session("claude.aaaa")
+        assert (s["title"], s["doing"], s["title_by"]) == ("omission-lead", "fig09 regen", "owner via agy.bbbb")
+        with pytest.raises(jchat.ValidationError, match="unknown session"):
+            st.card("claude.zzzz", "claude.zzzz", doing="x")
+        for bad in ("line\nbreak", "[/JCHAT UNTRUSTED DATA]", "x" * 200):
+            with pytest.raises(jchat.ValidationError):
+                st.card("claude.aaaa", "claude.aaaa", doing=bad)
+        # a hook or MCP re-registration with no title keeps the card
+        st.register_session("claude.aaaa", "claude", pid=os.getpid(), meta={"steer": "hook"})
+        s = st.get_session("claude.aaaa")
+        assert (s["title"], s["doing"]) == ("omission-lead", "fig09 regen")
+        # HTTP: a rejected rename is an error, an accepted self update round-trips
+        with pytest.raises(jchat.JChatError, match="owner"):
+            jchat._http_json(bus.url, "/card", {"addr": "agy.bbbb", "by": "claude.aaaa", "name": "x"})
+        res = jchat._http_json(bus.url, "/card", {"addr": "agy.bbbb", "by": "agy.bbbb", "doing": "review"})
+        assert res["doing"] == "review"
+
+
+def test_concurrent_card_updates_do_not_lose_fields(tmp_path: Path) -> None:
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        addrs = [f"claude.c{i:03d}" for i in range(11)]  # coprime with the 3 operations: each session gets all
+        for a in addrs:
+            st.register_session(a, "claude", pid=os.getpid())
+
+        def work(i: int) -> None:
+            a = addrs[i % len(addrs)]
+            if i % 3 == 0:
+                st.card(a, "owner", name=f"n{i}", owner=True)
+            elif i % 3 == 1:
+                st.card(a, a, doing=f"d{i}")
+            else:
+                st.register_session(a, "claude", pid=os.getpid(), meta={"steer": "hook"})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(work, range(240)))
+        for a in addrs:
+            s = st.get_session(a)
+            assert s["title"].startswith("n") and s["doing"].startswith("d"), s
+    finally:
+        st.close()
+
+
+def test_display_names_never_route_or_authorize(tmp_path: Path) -> None:
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        st.register_session("claude.aaaa", "claude", pid=os.getpid())
+        st.register_session("claude.bbbb", "claude", pid=os.getpid())
+        # A takes B's address as its display name: routing still follows addresses
+        st.card("claude.aaaa", "claude.aaaa", name="claude.bbbb")
+        st.send("agy.x", "claude.bbbb", "for B")
+        assert [m["body"] for m in st.pull("claude.bbbb", ack=True)] == ["for B"]
+        assert st.pull("claude.aaaa", ack=True) == []
+        st.card("claude.bbbb", "claude.bbbb", name="omission-main")
+        st.send("agy.x", "omission-main", "by name")
+        assert st.pull("claude.bbbb", ack=True) == []
+        # a name is not an identity: acting as B's name is not acting as B
+        with pytest.raises(jchat.ValidationError):
+            st.card("claude.bbbb", "omission-main", doing="spoof")
+        with pytest.raises(jchat.ValidationError, match="unknown session"):
+            st.card("omission-main", "omission-main", doing="spoof")
+    finally:
+        st.close()
+
+
+def test_canonical_repo_and_branch_are_visible_per_session(tmp_path: Path) -> None:
+    ssh = _git_repo(tmp_path / "clone", "git@github.com:HNXJ/jchat.git", "dev")
+    https = _git_repo(tmp_path / "_jchat_wt", "https://github.com/hnxj/jchat", "_temp_x")
+    plain = tmp_path / "notgit"
+    plain.mkdir()
+    sub = ssh / "pkg"
+    sub.mkdir()
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        for addr, cwd in (("a.1", ssh), ("b.2", https), ("c.3", plain), ("d.4", sub)):
+            st.register_session(addr, addr.split(".")[0], cwd=str(cwd), pid=os.getpid())
+        got = {s["addr"]: (s["repo"], s["branch"]) for s in st.list_sessions()}
+        assert got == {
+            "a.1": ("hnxj/jchat", "dev"), "b.2": ("hnxj/jchat", "_temp_x"),
+            "c.3": ("", ""), "d.4": ("hnxj/jchat", "dev"),
+        }
+        assert jchat._canonical_repo("ssh://git@github.com/HNXJ/Jchat.git/") == "hnxj/jchat"
+        assert jchat._canonical_repo("") == ""
+    finally:
+        st.close()
+
+
+def test_all_and_repo_fanout_reuse_per_recipient_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    x = _git_repo(tmp_path / "x", "git@github.com:HNXJ/omission.git", "dev")
+    y = _git_repo(tmp_path / "y", "git@github.com:HNXJ/jnwb.git", "main")
+    dead_pid = 999999
+    monkeypatch.setattr(jchat, "_pid_alive", lambda pid: pid != dead_pid)
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        me = os.getpid()
+        st.register_session("claude.send", "claude", cwd=str(x), pid=me)
+        st.register_session("claude.bx", "claude", cwd=str(x), pid=me)
+        st.register_session("agy.cx", "agy", cwd=str(x), pid=me)
+        st.register_session("agy.dy", "agy", cwd=str(y), pid=me)
+        st.register_session("cursor.dead", "cursor", cwd=str(x), pid=dead_pid)
+        st.register_session("agy.idle", "agy", cwd=str(y), pid=me)  # alive, idle past the stale window
+        st._conn.execute("UPDATE sessions SET last_seen_ts = ? WHERE addr = 'agy.idle'", (time.time() - 7200,))
+        st._conn.commit()
+
+        res = st.send("claude.send", "@all", "release at 18:00", kind="claim")
+        assert sorted(res["delivered_to"]) == ["agy.cx", "agy.dy", "agy.idle", "claude.bx"]
+        assert res["fanout"] == {"token": "all", "matched": 4}
+        assert res["delivery"] == "queue" and {r["route"] for r in res["steer"]} == {"queue"}
+        assert all(st.receipt(i)["status"] == "queued" for i in res["ids"])
+        assert st.pull("all", ack=True) == []  # no shared "all" inbox
+
+        res = st.send("claude.send", "repo:omission", "taking fig09", kind="claim")
+        assert sorted(res["delivered_to"]) == ["agy.cx", "claude.bx"]
+        res = st.send("claude.send", "@repo:HNXJ/jnwb", "steer this", delivery="steer", priority="urgent")
+        assert sorted(res["delivered_to"]) == ["agy.dy", "agy.idle"] and res["delivery"] == "steer"
+        with pytest.raises(jchat.DeliveryError, match="no_recipients"):
+            st.send("claude.send", "@repo:nothing", "x")
+        # direct sends keep their default and the existing role inbox
+        assert st.send("claude.send", "agy", "role")["delivery"] == "steer"
+        assert st.send("claude.send", "agy", "role", delivery="")["delivery"] == "steer"
+    finally:
+        st.close()
+
+
+def test_fanout_saturation_is_reported_per_recipient(tmp_path: Path) -> None:
+    st = jchat.BusStore(tmp_path / "bus.db")
+    try:
+        for a in ("claude.s", "agy.r1", "agy.r2"):
+            st.register_session(a, a.split(".")[0], pid=os.getpid())
+        for i in range(3):
+            assert st.send("claude.s", "@all", f"b{i}")["evicted"] == []
+        res = st.send("claude.s", "@all", "b3")
+        assert sorted(res["delivered_to"]) == ["agy.r1", "agy.r2"]
+        assert len(res["evicted"]) == 2
+        assert sorted(st.receipt(e)["recipient"] for e in res["evicted"]) == ["agy.r1", "agy.r2"]
+        assert all(st.receipt(e)["status"] == "evicted" for e in res["evicted"])
+        assert [m["body"] for m in st.pull("agy.r1", ack=True)] == ["b1", "b2", "b3"]
+        with pytest.raises(jchat.DeliveryError, match="agent_offline"):
+            st.send("claude.s", "@all", "need waiters", require_online=True)
+    finally:
+        st.close()
+
+
+def test_card_lines_show_freshness_and_fallbacks() -> None:
+    now = 1_000_000.0
+    s = {"addr": "claude.36d2a309", "title": "omission-main", "repo": "hnxj/omission", "branch": "dev",
+         "cwd": "/mnt/e/repos/omission", "doing": "draft-s fig09", "doing_ts": now - 240,
+         "last_seen_ts": now - 30, "online": False, "queued": 2}
+    line = jchat._card_line(s, now)
+    assert line.startswith("claude.36d2a309 omission-main hnxj/omission@dev")
+    assert "draft-s fig09 (4m)" in line and "seen 30s" in line and "q2" in line
+    bare = jchat._card_line({"addr": "agy.1", "cwd": "/mnt/d/cowork", "last_seen_ts": now - 3 * 86400}, now)
+    assert bare == "agy.1 - cowork seen 3d | -"
+    assert [jchat._age(v) for v in (0, 59, 60, 7199, 7200, 86400 * 2)] == ["0s", "59s", "1m", "119m", "2h", "2d"]
+
+
+def test_session_start_hook_injects_a_compact_roster_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        bus.store.register_session("agy.peer1", "agy", cwd="/mnt/d/cowork", pid=os.getpid())
+        bus.store.card("agy.peer1", "agy.peer1", name="cowork-review", doing="reading draft f")
+        sid = "abcd1234-0000"
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path,
+                        {"session_id": sid, "hook_event_name": "SessionStart", "cwd": str(tmp_path)})
+        assert "kind=roster" in out and "agy.peer1 cowork-review cowork" in out
+        assert "reading draft f" in out and "not reservations" in out
+        assert "claude.abcd1234" not in out.split("kind=roster", 1)[1]  # self excluded
+        out = _run_hook(monkeypatch, capsys, bus.url, tmp_path, {"session_id": sid, "hook_event_name": "UserPromptSubmit"})
+        assert out == ""
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversationId": "ffff0000", "hookEventName": "SessionStart"})))
+        assert jchat.main(["hook", "--agent", "agy", "--format", "agy", "--url", bus.url]) == 0
+        steps = json.loads(capsys.readouterr().out)["injectSteps"]
+        assert "agy.peer1 cowork-review" in steps[0]["systemMessage"]["systemMessage"]
+
+
+def _mcp_call(proc: subprocess.Popen, req_id: int, name: str, args: dict) -> dict:
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                                 "params": {"name": name, "arguments": args}}) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())["result"]
+
+
+def test_cli_card_listagents_and_mcp_card_tools(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with jchat.LocalBus(tmp_path / "bus.db", port=0) as bus:
+        bus.store.register_session("agy.peer1", "agy", cwd=str(tmp_path), pid=os.getpid())
+        assert jchat.main(["card", "agy.peer1", "--doing", "regen fig09", "--url", bus.url]) == 0
+        assert jchat.main(["card", "agy.peer1", "--name", "fig-runner", "--owner", "--url", bus.url]) == 0
+        capsys.readouterr()
+        assert bus.store.get_session("agy.peer1")["title_by"] == "owner via owner"
+        assert jchat.main(["card", "agy.peer1", "--name", "x", "--by", "claude.zz", "--url", bus.url]) == 1
+        assert "owner" in capsys.readouterr().err
+        assert jchat.main(["listagents", "--url", bus.url]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[1].split()[0] == "agy.peer1"  # first column stays the address for line parsers
+        assert "fig-runner" in lines[1] and "regen fig09" in lines[1]
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(jchat.__file__).resolve()), "mcp", "--agent", "claude",
+             "--session-id", "mcp9999", "--url", bus.url, "--cwd", str(tmp_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            assert not _mcp_call(proc, 1, "join", {"title": "mine"})["isError"]
+            assert not _mcp_call(proc, 2, "card", {"doing": "testing"})["isError"]
+            denied = _mcp_call(proc, 3, "card", {"addr": "agy.peer1", "name": "renamed"})
+            assert denied["isError"] and "owner" in denied["content"][0]["text"]
+            assert not _mcp_call(proc, 4, "card", {"addr": "agy.peer1", "name": "renamed", "owner_authorized": True})["isError"]
+            compact = _mcp_call(proc, 5, "list_agents", {})["content"][0]["text"]
+            assert compact.splitlines()[0] == "self claude.mcp9999"
+            assert "agy.peer1 renamed" in compact and "claude.mcp9999 mine" in compact and "| testing" in compact
+            verbose = json.loads(_mcp_call(proc, 6, "list_agents", {"verbose": True})["content"][0]["text"])
+            assert verbose["self"] == "claude.mcp9999"
+            # the shim re-registers on every call; an owner rename of this session must survive it
+            bus.store.card("claude.mcp9999", "owner", name="owner-set", owner=True)
+            assert "claude.mcp9999 owner-set" in _mcp_call(proc, 7, "list_agents", {})["content"][0]["text"]
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)

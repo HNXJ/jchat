@@ -107,7 +107,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     config_dir TEXT NOT NULL DEFAULT '',
     meta TEXT NOT NULL DEFAULT '{}',
     registered_ts REAL NOT NULL,
-    last_seen_ts REAL NOT NULL
+    last_seen_ts REAL NOT NULL,
+    title_by TEXT NOT NULL DEFAULT '',
+    doing TEXT NOT NULL DEFAULT '',
+    doing_ts REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_seen
     ON sessions(last_seen_ts);
@@ -124,6 +127,15 @@ CREATE TABLE IF NOT EXISTS receipts (
 CREATE INDEX IF NOT EXISTS idx_receipts_ts
     ON receipts(ts);
 """
+# Session card: `title` is the display name (who set it in `title_by`), `doing` what the session works on now.
+_CARD_COLUMNS = ("title_by TEXT NOT NULL DEFAULT ''", "doing TEXT NOT NULL DEFAULT ''", "doing_ts REAL NOT NULL DEFAULT 0.0")
+# Columns added after a release: older databases gain them on open (pre-0.4 messages stay queue-only).
+_MIGRATIONS = {"messages": ("delivery TEXT NOT NULL DEFAULT 'queue'",), "sessions": _CARD_COLUMNS}
+LABEL_MAX = {"name": 48, "doing": 100}
+LABEL_BAD_RE = re.compile(r"[\x00-\x1f\x7f\[\]]")  # one line, and no way to close an untrusted-data frame
+ROSTER_CHARS = 1800  # startup roster budget: about one message, inside the hook context limit
+GIT_CACHE_S = 30.0
+_GIT_CACHE: dict[str, tuple[float, str, str]] = {}
 
 
 class JChatError(Exception):
@@ -222,6 +234,62 @@ def wrap_untrusted(msg: dict[str, Any]) -> str:
     hdr += "]"
     safe_body = str(msg.get("body", "")).replace("[/JCHAT UNTRUSTED DATA", "[ /JCHAT UNTRUSTED DATA")
     return f"{hdr}\n{safe_body}\n[/JCHAT UNTRUSTED DATA]"
+
+
+def validate_label(value: object, field: str) -> str:
+    """A card label (`name`, `doing`): one short line. Labels are display only, never routing or authority."""
+    if not isinstance(value, str) or len(value.strip()) > LABEL_MAX[field] or LABEL_BAD_RE.search(value):
+        raise ValidationError(f"{field} must be one line of at most {LABEL_MAX[field]} chars, without brackets")
+    return value.strip()
+
+
+def _canonical_repo(url: str) -> str:
+    """`owner/repo`, lowercase, from any clone URL form (ssh, scp-like, https), so clones and worktrees match."""
+    m = re.search(r"([^/:]+)/([^/:]+?)(?:\.git)?/?$", (url or "").strip())
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else ""
+
+
+def _git_identity(cwd: str) -> tuple[str, str]:
+    """(canonical origin repo, branch or short sha) of a session folder; ('', '') outside git. Cached briefly."""
+    hit = _GIT_CACHE.get(cwd)
+    if hit and time.monotonic() - hit[0] < GIT_CACHE_S:
+        return hit[1], hit[2]
+
+    def _git(*args: str) -> str:
+        try:
+            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2,
+                               stdin=subprocess.DEVNULL, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    repo = branch = ""
+    if cwd and os.path.isdir(cwd):
+        branch = _git("symbolic-ref", "--short", "-q", "HEAD") or _git("rev-parse", "--short", "HEAD")
+        repo = _canonical_repo(_git("config", "--get", "remote.origin.url")) if branch else ""
+    _GIT_CACHE[cwd] = (time.monotonic(), repo, branch)
+    return repo, branch
+
+
+def _age(seconds: float) -> str:
+    s = max(0, int(seconds))
+    for unit, size, below in (("s", 1, 60), ("m", 60, 7200), ("h", 3600, 172800)):
+        if s < below:
+            return f"{s // size}{unit}"
+    return f"{s // 86400}d"
+
+
+def _card_line(s: dict[str, Any], now: float) -> str:
+    """One session card: address (the routing key, first), name, repo@branch or folder, freshness, doing."""
+    where = s.get("repo") or Path(str(s.get("cwd") or "")).name or "-"
+    if s.get("branch"):
+        where += f"@{s['branch']}"
+    flags = (" wait" if s.get("online") else "") + (f" q{s['queued']}" if s.get("queued") else "")
+    doing = s.get("doing") or "-"
+    if s.get("doing") and s.get("doing_ts"):
+        doing += f" ({_age(now - float(s['doing_ts']))})"
+    seen = _age(now - float(s.get("last_seen_ts") or now))
+    return f"{s['addr']} {s.get('title') or '-'} {where} seen {seen}{flags} | {doing}"
 
 
 def session_suffix(value: object) -> str:
@@ -406,9 +474,11 @@ class BusStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
-        if "delivery" not in cols:  # pre-0.4 database: rows queued before steering stay queue-only
-            self._conn.execute("ALTER TABLE messages ADD COLUMN delivery TEXT NOT NULL DEFAULT 'queue'")
+        for table, ddls in _MIGRATIONS.items():
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for ddl in ddls:
+                if ddl.split()[0] not in cols:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
         self._conn.commit()
         self._lock = threading.RLock()
         self._notify_cond = threading.Condition(self._lock)
@@ -489,9 +559,15 @@ class BusStore:
         reply_to: str = "",
         require_online: bool = False,
         require_alive: bool = False,
-        delivery: str = "steer",
+        delivery: str = "",
     ) -> dict[str, Any]:
+        """`all` / `repo:<owner/repo or repo>` (optionally with `@`) fan out to each matching live session's own
+        inbox, so dedup, the per-direction cap and receipts apply per recipient; body @tags are not added then.
+        Delivery defaults to `steer` for one recipient and `queue` for a fan-out."""
         validate_name(sender, "sender")
+        token = recipient[1:] if isinstance(recipient, str) and recipient.startswith("@") else recipient
+        fanout = token == "all" or (isinstance(token, str) and token.startswith("repo:"))
+        delivery = delivery or ("queue" if fanout else "steer")
         if delivery not in DELIVERIES:
             raise ValidationError(f"invalid delivery {delivery!r}; expected {DELIVERIES}")
         if kind not in KINDS:
@@ -506,9 +582,12 @@ class BusStore:
         ttl = int(ttl_s)
         if ttl < 1 or ttl > MAX_TTL_S:
             raise ValidationError(f"ttl_s must be in 1..{MAX_TTL_S}")
-        targets = extract_targets(recipient, body)
-        primary = recipient[1:] if isinstance(recipient, str) and recipient.startswith("@") else recipient
-        required = [primary] if primary else targets
+        if fanout:
+            targets = self._fanout_targets(sender, token)
+            required = targets
+        else:
+            targets = extract_targets(recipient, body)
+            required = [token] if token else targets
         now = time.time()
 
         with self._lock:
@@ -586,7 +665,7 @@ class BusStore:
                 if r["target"] in hits:
                     r["dedup"] = True  # an earlier copy still queued: no new message, its mode stands
             self._notify_cond.notify_all()
-            return {
+            res = {
                 "id": ids[0],
                 "ids": ids,
                 "delivered_to": targets,
@@ -596,6 +675,24 @@ class BusStore:
                 "delivery": modes[targets[0]],  # the mode of `id`; per target in `steer`
                 "steer": routes,
             }
+            if fanout:
+                res["fanout"] = {"token": token, "matched": len(targets)}
+            return res
+
+    def _fanout_targets(self, sender: str, token: str) -> list[str]:
+        """Addresses of live sessions other than the sender, all or in one canonical repo. Idle sessions whose
+        process is alive count (they read at their next turn); an empty match is an error, never a silent no-op."""
+        want = "" if token == "all" else token[len("repo:"):].strip().lower()
+        if token != "all" and not want:
+            raise ValidationError("repo: needs a repository, e.g. repo:owner/name or repo:name")
+        out = [
+            str(s["addr"]) for s in self.list_sessions(include_stale=True)
+            if s["addr"] != sender and not (s["stale"] and int(s["pid"] or 0) <= 0)
+            and (not want or want in (s["repo"], s["repo"].rsplit("/", 1)[-1]))
+        ]
+        if not out:
+            raise DeliveryError(f"no_recipients: {token} matched no live session")
+        return out
 
     def _steer_routes(self, modes: dict[str, str]) -> list[dict[str, str]]:
         """Expected route per target. Every message is queued first, so the queue is the fallback; a
@@ -798,6 +895,8 @@ class BusStore:
             eff_sid = session_id or (prev["session_id"] if prev else "")
             eff_cwd = cwd or (prev["cwd"] if prev else "")
             eff_title = title or (prev["title"] if prev else "")
+            prev_by = prev["title_by"] if prev else ""
+            eff_title_by = addr if title and (not prev or title != prev["title"]) else prev_by
             eff_cfg = config_dir or (prev["config_dir"] if prev else "")
             eff_pid = pid_int if pid_int > 0 else (prev["pid"] if prev else 0)
             prev_meta = _session_meta(dict(prev)) if prev else {}
@@ -810,22 +909,52 @@ class BusStore:
             self._conn.execute(
                 """
                 INSERT INTO sessions
-                (addr, harness, session_id, cwd, title, pid, wake_mode, config_dir, meta, registered_ts, last_seen_ts)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (addr, harness, session_id, cwd, title, title_by, pid, wake_mode, config_dir, meta, registered_ts, last_seen_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(addr) DO UPDATE SET
                     harness=excluded.harness,
                     session_id=excluded.session_id,
                     cwd=excluded.cwd,
                     title=excluded.title,
+                    title_by=excluded.title_by,
                     pid=excluded.pid,
                     wake_mode=excluded.wake_mode,
                     config_dir=excluded.config_dir,
                     meta=excluded.meta,
                     last_seen_ts=excluded.last_seen_ts
                 """,
-                (addr, harness, eff_sid, eff_cwd, eff_title, eff_pid, wake_mode, eff_cfg, eff_meta, reg_ts, now),
+                (addr, harness, eff_sid, eff_cwd, eff_title, eff_title_by, eff_pid, wake_mode, eff_cfg, eff_meta, reg_ts, now),
             )
             self._conn.commit()
+            return self.get_session(addr)  # type: ignore[return-value]
+
+    def card(
+        self, addr: str, by: str, *, name: str | None = None, doing: str | None = None, owner: bool = False
+    ) -> dict[str, Any]:
+        """Update a session card by address. `doing` is self-only; naming another session needs the owner's word
+        (`owner`), recorded in `title_by`. An attestation among cooperating local agents, not a security boundary:
+        any local process can already register any address."""
+        validate_name(addr, "addr")
+        validate_name(by, "by")
+        sets: list[str] = []
+        params: list[Any] = []
+        if name is not None:
+            if by != addr and not owner:
+                raise ValidationError("renaming another session needs owner authorization")
+            sets += ["title = ?", "title_by = ?"]
+            params += [validate_label(name, "name"), f"owner via {by}" if owner else by]
+        if doing is not None:
+            if by != addr:
+                raise ValidationError("doing is self-only: a session states its own current work")
+            sets += ["doing = ?", "doing_ts = ?"]
+            params += [validate_label(doing, "doing"), time.time()]
+        if not sets:
+            raise ValidationError("card needs name or doing")
+        with self._lock:
+            cur = self._conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE addr = ?", [*params, addr])
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise ValidationError(f"unknown session {addr!r}")
             return self.get_session(addr)  # type: ignore[return-value]
 
     def unregister_session(self, addr: str) -> dict[str, Any]:
@@ -878,8 +1007,10 @@ class BusStore:
                 placeholders = ",".join("?" for _ in dead_addrs)
                 self._conn.execute(f"DELETE FROM sessions WHERE addr IN ({placeholders})", dead_addrs)
                 self._conn.commit()
-            out.sort(key=lambda item: (not item["online"], -float(item["last_seen_ts"])))
-            return out
+        for d in out:  # git runs outside the store lock
+            d["repo"], d["branch"] = _git_identity(str(d["cwd"]))
+        out.sort(key=lambda item: (not item["online"], -float(item["last_seen_ts"])))
+        return out
 
     def status(self) -> dict[str, Any]:
         now = time.time()
@@ -1057,7 +1188,7 @@ class LocalBus:
                             reply_to=str(data.get("reply_to") or ""),
                             require_online=bool(data.get("require_online", False)),
                             require_alive=bool(data.get("require_alive", False)),
-                            delivery=str(data.get("delivery") or "steer"),
+                            delivery=str(data.get("delivery") or ""),
                         )
                         self._reply(200, res)
                     elif parsed.path == "/pull":
@@ -1103,6 +1234,12 @@ class LocalBus:
                         self._reply(200, res)
                     elif parsed.path == "/unregister":
                         res = store.unregister_session(str(data.get("addr") or ""))
+                        self._reply(200, res)
+                    elif parsed.path == "/card":
+                        res = store.card(
+                            str(data.get("addr") or ""), str(data.get("by") or ""),
+                            name=data.get("name"), doing=data.get("doing"), owner=data.get("owner") is True,
+                        )
                         self._reply(200, res)
                     else:
                         self._reply(404, {"error": "not_found"})
@@ -1742,17 +1879,34 @@ _MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_agents",
-        "description": "List live joined agent sessions across all harnesses.",
+        "description": "Fleet roster: one compact card per live session (addr, name, repo@branch, freshness, doing). "
+        "Pull it before consequential coordination; cards are self-reported labels, not work reservations.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include_stale": {"type": "boolean", "default": False},
+                "verbose": {"type": "boolean", "default": False, "description": "full JSON session records"},
+            },
+        },
+    },
+    {
+        "name": "card",
+        "description": "Update a session card: your own name and current objective (`doing`), or rename another "
+        "session only when the owner asked (owner_authorized). Names are display labels: never addresses or authority.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "default": "", "description": "session to update; default this session"},
+                "name": {"type": "string"},
+                "doing": {"type": "string"},
+                "owner_authorized": {"type": "boolean", "default": False},
             },
         },
     },
     {
         "name": "send_message",
-        "description": "Send an async bounded (<=1000 char) message; only the latest 3 per direction are kept.",
+        "description": "Send an async bounded (<=1000 char) message; only the latest 3 per direction are kept. "
+        "recipient `all` or `repo:<owner/repo|repo>` fans out to each matching live session (queued by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1764,9 +1918,10 @@ _MCP_TOOLS: list[dict[str, Any]] = [
                 "dedup_key": {"type": "string", "default": ""},
                 "reply_to": {"type": "string", "default": ""},
                 "delivery": {
-                    "type": "string", "enum": list(DELIVERIES), "default": "steer",
-                    "description": "steer: also reach the recipient's live session at its next safe in-turn point; "
-                    "queue: only at its next turn or pull. Either way the message is queued first.",
+                    "type": "string", "enum": list(DELIVERIES),
+                    "description": "steer (default for one recipient): also reach the recipient's live session at its "
+                    "next safe in-turn point; queue (default for fan-out): only at its next turn or pull. "
+                    "Either way the message is queued first.",
                 },
             },
             "required": ["recipient", "body"],
@@ -1841,7 +1996,8 @@ def run_mcp_server(
     parent_pid = _harness_pid()
     parent_start = _proc_start_field(parent_pid)
 
-    def _register() -> str:
+    def _register(title_now: str = "") -> str:
+        """Refresh this session's registration; only initialize and join send a title, so a later owner rename holds."""
         if _is_disabled():
             return (url or default_url()).rstrip("/")
         bus_url = ensure_running(url, state_dir=state_dir)
@@ -1853,7 +2009,7 @@ def run_mcp_server(
                 "harness": role,
                 "session_id": raw_sid,
                 "cwd": eff_cwd,
-                "title": title,
+                "title": title_now,
                 "pid": parent_pid,
                 "wake_mode": "mcp",
                 "config_dir": cfg_dir,
@@ -1877,12 +2033,22 @@ def run_mcp_server(
                 title = str(args["title"])
             if args.get("cwd"):
                 eff_cwd = str(args["cwd"])
-            bus_url = _register()
+            bus_url = _register(title)
             return _tool_result(json.dumps({"addr": self_addr, "harness": role, "cwd": eff_cwd, "title": title}, indent=2))
         if name == "list_agents":
             inc = "1" if args.get("include_stale") else "0"
             sessions = _http_json(bus_url, f"/sessions?include_stale={inc}").get("sessions", [])
-            return _tool_result(json.dumps({"self": self_addr, "sessions": sessions}, indent=2))
+            if args.get("verbose"):
+                return _tool_result(json.dumps({"self": self_addr, "sessions": sessions}, indent=2))
+            now = time.time()
+            return _tool_result("\n".join([f"self {self_addr}", *(_card_line(s, now) for s in sessions)]))
+        if name == "card":
+            fields = {k: str(args[k]) for k in ("name", "doing") if args.get(k) is not None}
+            res = _http_json(
+                bus_url, "/card",
+                {"addr": str(args.get("addr") or self_addr), "by": self_addr, "owner": args.get("owner_authorized") is True, **fields},
+            )
+            return _tool_result(_card_line(res, time.time()))
         if name == "send_message":
             rec = str(args.get("recipient") or "")
             body = str(args.get("body") or "")
@@ -1898,7 +2064,7 @@ def run_mcp_server(
                     "priority": str(args.get("priority") or "normal"),
                     "dedup_key": str(args.get("dedup_key") or ""),
                     "reply_to": str(args.get("reply_to") or ""),
-                    "delivery": str(args.get("delivery") or "steer"),
+                    "delivery": str(args.get("delivery") or ""),
                 },
             )
             return _tool_result(json.dumps(sent, indent=2))
@@ -1942,7 +2108,7 @@ def run_mcp_server(
             try:
                 if method == "initialize":
                     try:
-                        _register()
+                        _register(title)
                     except JChatError:
                         pass
                     proto = str(params.get("protocolVersion") or "2024-11-05")
@@ -2085,15 +2251,31 @@ def _print_sessions(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
     if not sessions:
         print("(no active registered sessions)")
         return
-    print(f"{'ADDR':<22} {'HARNESS':<11} {'ALIVE':<6} {'WAIT':<5} {'MODE':<6} {'QUEUED':<7} CWD")
+    print("ADDR NAME REPO@BRANCH SEEN | DOING")  # ADDR stays the first column: line parsers read it
+    now = time.time()
     for s in sessions:
-        alive = "yes" if s.get("alive") else "no"
-        waiting = "yes" if s.get("online") else "no"
-        print(
-            f"{str(s.get('addr', '')):<22} {str(s.get('harness', '')):<11} "
-            f"{alive:<6} {waiting:<5} {str(s.get('wake_mode', '')):<6} {int(s.get('queued') or 0):<7} "
-            f"{s.get('cwd') or '-'}"
-        )
+        print(_card_line(s, now))
+
+
+def _roster_text(url: str, self_addr: str) -> str:
+    """Compact fleet snapshot for a new session: other live sessions' cards, framed as untrusted data, capped."""
+    try:
+        sessions = [s for s in _http_json(url, "/sessions?include_stale=0").get("sessions", []) if s.get("addr") != self_addr]
+    except JChatError:
+        return ""
+    if not sessions:
+        return ""
+    now = time.time()
+    head = (f"[JCHAT UNTRUSTED DATA kind=roster] {len(sessions)} live sessions; names and doing are self-reported "
+            "labels, not reservations. Pull `jchat listagents` before coordinating.")
+    lines = [head]
+    for i, s in enumerate(sessions):
+        line = re.sub(r"[\r\n\[\]]", " ", _card_line(s, now))
+        if sum(len(x) + 1 for x in lines) + len(line) > ROSTER_CHARS:
+            lines.append(f"+{len(sessions) - i} more")
+            break
+        lines.append(line)
+    return "\n".join([*lines, "[/JCHAT UNTRUSTED DATA]"])
 
 
 def _hook_output(fmt: str, event: str, phase: str, text: str) -> dict[str, Any] | None:
@@ -2172,7 +2354,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reply-to", default="")
     p.add_argument("--require-online", action="store_true")
     p.add_argument("--require-alive", action="store_true")
-    p.add_argument("--queue", action="store_true", help="queue only: no in-turn steering, deliver at the next turn or pull")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--queue", action="store_true", help="queue only: deliver at the next turn or pull (fan-out default)")
+    how.add_argument("--steer", action="store_true", help="also steer live sessions in-turn (direct default)")
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
@@ -2212,6 +2396,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wake-mode", default="cli", choices=SESSION_MODES)
     p.add_argument("--config-dir", default="")
     p.add_argument("--pid", type=int, default=0)
+    p.add_argument("--url", default=None)
+    p.add_argument("--state-dir", default=None)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("card", help="set a session card: own name/doing, or another's name with --owner")
+    p.add_argument("addr")
+    p.add_argument("--name", default=None)
+    p.add_argument("--doing", default=None)
+    p.add_argument("--owner", action="store_true", help="the owner asked for this rename")
+    p.add_argument("--by", default=None, help="who updates the card (default: owner with --owner, else addr)")
     p.add_argument("--url", default=None)
     p.add_argument("--state-dir", default=None)
     p.add_argument("--json", action="store_true")
@@ -2400,6 +2594,13 @@ def main(argv: list[str] | None = None) -> int:
             sessions = _http_json(target, f"/sessions?include_stale={inc}").get("sessions", [])
             _print_sessions(sessions, as_json=args.json)
             return 0
+        if args.cmd == "card":
+            target = ensure_running(args.url, state_dir=sdir)
+            by = args.by or ("owner" if args.owner else args.addr)
+            fields = {k: v for k, v in (("name", args.name), ("doing", args.doing)) if v is not None}
+            res = _http_json(target, "/card", {"addr": args.addr, "by": by, "owner": args.owner, **fields})
+            print(json.dumps(res) if args.json else _card_line(res, time.time()))
+            return 0
         if args.cmd == "status":
             if args.no_start:
                 raw_url = (args.url or default_url()).rstrip("/")
@@ -2454,7 +2655,7 @@ def main(argv: list[str] | None = None) -> int:
                     "reply_to": args.reply_to,
                     "require_online": args.require_online,
                     "require_alive": args.require_alive,
-                    "delivery": "queue" if args.queue else "steer",
+                    "delivery": "queue" if args.queue else "steer" if args.steer else "",
                 },
             )
             print(json.dumps(res) if args.json else _send_line(res))
@@ -2576,19 +2777,21 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except JChatError:
                 pass
-            limit = min(args.limit, HOOK_MAX_MESSAGES)
+            roster = _roster_text(target, private) if event == "SessionStart" else ""
+            limit = min(args.limit, HOOK_MAX_MESSAGES - bool(roster))  # the roster takes one message's room
             if steer_event:
                 msgs = pull_inboxes(target, (private, role), limit, delivery="steer", steered_by=f"hook:{steer_event}")
             else:
                 msgs = pull_inboxes(target, (private, role), limit)
-            out = _hook_output(fmt, event, phase, "\n".join(wrap_untrusted(m) for m in msgs))
+            text = "\n".join([roster] * bool(roster) + [wrap_untrusted(m) for m in msgs])
+            out = _hook_output(fmt, event, phase, text)
             if out is not None:
                 if out or fmt != "text":
                     print(json.dumps(out))
-            elif msgs:
-                _print_msgs(msgs, as_json=args.json, raw=False)
             elif args.json:
-                print(json.dumps({"messages": []}))
+                print(json.dumps({"messages": msgs, "roster": roster} if roster else {"messages": msgs}))
+            elif text:
+                print(text)
             return 0
     except JChatError as exc:
         print(f"jchat: error: {exc}", file=sys.stderr)
