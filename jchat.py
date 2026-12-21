@@ -132,8 +132,9 @@ _CARD_COLUMNS = ("title_by TEXT NOT NULL DEFAULT ''", "doing TEXT NOT NULL DEFAU
 # Columns added after a release: older databases gain them on open (pre-0.4 messages stay queue-only).
 _MIGRATIONS = {"messages": ("delivery TEXT NOT NULL DEFAULT 'queue'",), "sessions": _CARD_COLUMNS}
 LABEL_MAX = {"name": 48, "doing": 100}
-LABEL_BAD_RE = re.compile(r"[\x00-\x1f\x7f\[\]]")  # one line, and no way to close an untrusted-data frame
+LABEL_BAD_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\\[\\]]")  # one line, and no way to close an untrusted-data frame
 ROSTER_CHARS = 1800  # startup roster budget: about one message, inside the hook context limit
+CARD_LINE_MAX = 240  # one card line, so a long label cannot crowd out the rest of the roster
 GIT_CACHE_S = 30.0
 _GIT_CACHE: dict[str, tuple[float, str, str]] = {}
 
@@ -284,12 +285,13 @@ def _card_line(s: dict[str, Any], now: float) -> str:
     where = s.get("repo") or Path(str(s.get("cwd") or "")).name or "-"
     if s.get("branch"):
         where += f"@{s['branch']}"
-    flags = (" wait" if s.get("online") else "") + (f" q{s['queued']}" if s.get("queued") else "")
+    flags = "".join((" wait" * bool(s.get("online")), " stale" * bool(s.get("stale")), f" q{s.get('queued')}" * bool(s.get("queued"))))
     doing = s.get("doing") or "-"
     if s.get("doing") and s.get("doing_ts"):
         doing += f" ({_age(now - float(s['doing_ts']))})"
     seen = _age(now - float(s.get("last_seen_ts") or now))
-    return f"{s['addr']} {s.get('title') or '-'} {where} seen {seen}{flags} | {doing}"
+    line = f"{s['addr']} {s.get('title') or '-'} {where} seen {seen}{flags} | {doing}"
+    return LABEL_BAD_RE.sub(" ", line)[:CARD_LINE_MAX]  # rows stored before label checks, or odd folder names
 
 
 def session_suffix(value: object) -> str:
@@ -600,7 +602,7 @@ class BusStore:
                     self._conn.commit()
                     raise DeliveryError(f"agent_offline: {', '.join(offline)}")
             if require_alive:
-                sessions = self.list_sessions()
+                sessions = self.list_sessions(git=False)  # under the store lock: no git subprocesses
                 live_targets = set(self._waiters)
                 for sess in sessions:
                     live_targets.add(str(sess["addr"]))
@@ -894,8 +896,13 @@ class BusStore:
             reg_ts = prev["registered_ts"] if prev else now
             eff_sid = session_id or (prev["session_id"] if prev else "")
             eff_cwd = cwd or (prev["cwd"] if prev else "")
-            eff_title = title or (prev["title"] if prev else "")
+            # a registration title is cleaned, not rejected (older clients send any text), and never overrides
+            # an owner rename: after one, only `card` changes the name
+            title = LABEL_BAD_RE.sub(" ", title).strip()[: LABEL_MAX["name"]]
             prev_by = prev["title_by"] if prev else ""
+            if prev_by.startswith("owner via "):
+                title = ""
+            eff_title = title or (prev["title"] if prev else "")
             eff_title_by = addr if title and (not prev or title != prev["title"]) else prev_by
             eff_cfg = config_dir or (prev["config_dir"] if prev else "")
             eff_pid = pid_int if pid_int > 0 else (prev["pid"] if prev else 0)
@@ -975,7 +982,10 @@ class BusStore:
             d["alive"] = _session_alive(d)
             return d
 
-    def list_sessions(self, *, stale_s: float = DEFAULT_STALE_SESSION_S, include_stale: bool = False) -> list[dict[str, Any]]:
+    def list_sessions(
+        self, *, stale_s: float = DEFAULT_STALE_SESSION_S, include_stale: bool = False, git: bool = True
+    ) -> list[dict[str, Any]]:
+        """Registered sessions; `git` adds repo/branch (subprocesses: never call with it while holding the lock)."""
         now = time.time()
         with self._lock:
             self._purge_expired(now)
@@ -1007,8 +1017,8 @@ class BusStore:
                 placeholders = ",".join("?" for _ in dead_addrs)
                 self._conn.execute(f"DELETE FROM sessions WHERE addr IN ({placeholders})", dead_addrs)
                 self._conn.commit()
-        for d in out:  # git runs outside the store lock
-            d["repo"], d["branch"] = _git_identity(str(d["cwd"]))
+        for d in out:
+            d["repo"], d["branch"] = _git_identity(str(d["cwd"])) if git else ("", "")
         out.sort(key=lambda item: (not item["online"], -float(item["last_seen_ts"])))
         return out
 
@@ -1032,7 +1042,7 @@ class BusStore:
                 }
                 for name in all_names
             ]
-            sessions = self.list_sessions()
+            sessions = self.list_sessions(git=False)
             return {
                 "node": "localhost",
                 "version": VERSION,
@@ -2270,7 +2280,7 @@ def _roster_text(url: str, self_addr: str) -> str:
             "labels, not reservations. Pull `jchat listagents` before coordinating.")
     lines = [head]
     for i, s in enumerate(sessions):
-        line = re.sub(r"[\r\n\[\]]", " ", _card_line(s, now))
+        line = _card_line(s, now)
         if sum(len(x) + 1 for x in lines) + len(line) > ROSTER_CHARS:
             lines.append(f"+{len(sessions) - i} more")
             break
@@ -2321,6 +2331,10 @@ def _send_line(res: dict[str, Any]) -> str:
         f"{r['target']}={r['route']}" + (f"({r['reason']})" if r.get("reason") else "") for r in res.get("steer") or []
     )
     line = f"{res['id']} -> {','.join(res['delivered_to'])} ({res['status']})"
+    if res.get("fanout"):
+        line += f" {res['fanout']['token']} matched={res['fanout']['matched']}"
+    if res.get("evicted"):
+        line += f" evicted={len(res['evicted'])} (oldest unread displaced, cap_3; see receipts)"
     return f"{line} via {routes}" if routes else line
 
 
