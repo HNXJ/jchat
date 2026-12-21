@@ -63,5 +63,5 @@ In every run a queue-mode message stayed `queued` through the turn, the steer to
 - `GET /wait?agent=<name>&also=<name,...>&timeout=<sec>&limit=<int>&ack=<0|1>` -> `{"messages": [...]}` (`limit` caps the total across `agent` and `also`, `agent` first; messages are marked `read` only after the reply is written, see Blocked waiters)
 - `POST /send` `{sender, recipient, body, kind?, ref?, priority?, ttl_s?, dedup_key?, reply_to?, require_online?, require_alive?, delivery?}` -> `{"id": str, "ids": [...], "delivered_to": [...], "evicted": [...], "status": "queued", "reason": "", "delivery": "steer"|"queue", "steer": [{"target": str, "route": str, "reason": str, "delivery": str, "dedup"?: true}, ...], "fanout"?: {"token": str, "matched": int}}`
 - `POST /pull` `{agent, limit?, priority?, lease_s?, ack?, delivery?, steered_by?}` -> `{"messages": [...]}` (`delivery` restricts to one mode; `steered_by` labels the read receipt `steered:<label>`; CLI `jchat pull --also` pulls multiple inboxes in order)
-- `POST /ack` `{id, agent}` -> `{"id": str, "status": "read", "deleted": bool}`
+- `POST /ack` `{id, agent}` -> `{"id": str, "status": str, "deleted": bool}` (`status` is the receipt's; `unknown` without one)
 - `GET /receipt/<id>` -> `{"id": str, "status": str, "reason": str, "sender": str, "recipient": str, "reply_to": str, "reply_target": str, "ts": float}`

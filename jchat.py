@@ -915,13 +915,17 @@ class BusStore:
                 "DELETE FROM messages WHERE id = ? AND recipient = ?", (msg_id, agent)
             )
             deleted = cur.rowcount > 0
-            prev = self._conn.execute("SELECT recipient, reason FROM receipts WHERE id = ?", (msg_id,)).fetchone()
+            prev = self._conn.execute(
+                "SELECT recipient, status, reason FROM receipts WHERE id = ?", (msg_id,)
+            ).fetchone()
+            status = prev["status"] if prev else "unknown"
             if deleted or (prev and prev["recipient"] == agent and prev["reason"].endswith(TAKEN)):
                 # the row expired or was displaced after the recipient took it: it was read all the same
                 reason = prev["reason"] if prev and prev["reason"].startswith("steered:") else ""
-                self._record_receipt(msg_id, "read", reason)
+                status = "read"
+                self._record_receipt(msg_id, status, reason)
             self._conn.commit()
-            return {"id": msg_id, "status": "read", "deleted": deleted}
+            return {"id": msg_id, "status": status, "deleted": deleted}
 
     def receipt(self, msg_id: str) -> dict[str, Any] | None:
         now = time.time()

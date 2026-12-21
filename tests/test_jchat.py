@@ -2233,7 +2233,7 @@ def test_receipts_tell_what_happened_to_expired_and_displaced_messages(tmp_path:
         assert st.receipt(first)["reason"] == "cap_3 after delivery"
         assert st.ack(first, "c")["deleted"] is False and st.receipt(first)["status"] == "read"
         unseen = [st.send("a", "d", f"m{i}")["id"] for i in range(4)][0]  # displaced before "d" ever pulled
-        st.ack(unseen, "d")
+        assert st.ack(unseen, "d") == {"id": unseen, "status": "evicted", "deleted": False}
         assert (st.receipt(unseen)["status"], st.receipt(unseen)["reason"]) == ("evicted", "cap_3")
     finally:
         st.close()
