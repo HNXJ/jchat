@@ -22,9 +22,8 @@ Overwritten each session. Where this file and git or a gate disagree, git and th
 
 ## Environment
 
-- Hosts: `vlix` (Linux, `pytest` in `~/.venvs/jarness-test`) runs 0.5.0 (daemon restarted, `DOCTOR: PASS`, both skill copies updated); `vmac` (macOS) ran 0.4.1 per jarness `4b9221a` and is not upgraded yet. 0.4.1 and 0.5.0 work together.
+- Hosts: `vlix` (Linux, `pytest` in `~/.venvs/jarness-test`) and `vmac` (macOS) both run 0.5.0: daemon restarted, `DOCTOR: PASS`, skill copied to each Claude profile (`vmac` per jarness `eec2020`).
 
 ## Next action
 
-- `vmac`: `pip install -U jchat`, `jchat restart`, `jchat doctor`, copy the skill to each profile; hooks need no change.
 - Post-deployment evaluation, from receipts and logs only: baseline at the 0.4.0 install over 24 h was 921 board receipts of 937, all 301 `cap_3` evictions and 140 of 145 `ttl_expired` failures from the board, 16 peer receipts with 5 failed, and 0 cards with `doing` (query in jarness `artifacts/ref/handout_2026-12-21.md`). The board stopped START/END notices on `vlix` on 2026-12-21 16:02 (jarness `3c532ae`): measure from there.
